@@ -4114,17 +4114,48 @@ impl MessageEncoder {
         &self,
         msg: Message,
     ) -> Result<MessageWithHeader, ProtocolError> {
+        let (frame, _) = self.encode_message_async_with_status(msg).await?;
+        Ok(frame)
+    }
+
+    /// Encodes and streams `msg` directly to an async writer.
+    pub async fn write_message<W: AsyncWrite + Unpin>(
+        &self,
+        msg: Message,
+        writer: &mut W,
+    ) -> Result<u64, ProtocolError> {
+        let (written, _) = self.write_message_with_body_status(msg, writer).await?;
+        Ok(written)
+    }
+
+    /// Encodes and streams `msg` directly to an async writer, also reporting whether a
+    /// `ResponseMessage` body failed pre-flight validation and was rewritten into a wire
+    /// failure response (`ChunkFetchFailure` / `RpcFailure`).
+    pub(crate) async fn write_message_with_body_status<W: AsyncWrite + Unpin>(
+        &self,
+        msg: Message,
+        writer: &mut W,
+    ) -> Result<(u64, Option<String>), ProtocolError> {
+        let (mut frame, body_error) = self.encode_message_async_with_status(msg).await?;
+        let written = frame.write_to(writer).await?;
+        Ok((written, body_error))
+    }
+
+    async fn encode_message_async_with_status(
+        &self,
+        msg: Message,
+    ) -> Result<(MessageWithHeader, Option<String>), ProtocolError> {
         if let Some(body) = msg.body() {
             if let Err(err) = validate_body_async(body).await {
                 if let Message::Response(ref resp) = msg {
-                    if let Ok(failure) = resp.create_failure_response(err.to_string()) {
-                        error!(message = %msg, error = %err, "Error preparing response body; sending failure response");
+                    let err_str = err.to_string();
+                    if let Ok(failure) = resp.create_failure_response(err_str.clone()) {
+                        error!(message = %msg, error = %err_str, "Error preparing response body; sending failure response");
                         let failure_msg = Message::Response(failure);
                         let header = encode_wire_header(&failure_msg, 0, self.max_frame_size)?;
-                        return Ok(MessageWithHeader::with_source(
-                            header,
-                            None,
-                            self.source.clone(),
+                        return Ok((
+                            MessageWithHeader::with_source(header, None, self.source.clone()),
+                            Some(err_str),
                         ));
                     }
                 }
@@ -4135,21 +4166,10 @@ impl MessageEncoder {
         let body_size = msg.body().map_or(0, ManagedBuffer::size);
         let header = encode_wire_header(&msg, body_size, self.max_frame_size)?;
         let body = msg.into_body().filter(|b| !b.is_empty());
-        Ok(MessageWithHeader::with_source(
-            header,
-            body,
-            self.source.clone(),
+        Ok((
+            MessageWithHeader::with_source(header, body, self.source.clone()),
+            None,
         ))
-    }
-
-    /// Encodes and streams `msg` directly to an async writer.
-    pub async fn write_message<W: AsyncWrite + Unpin>(
-        &self,
-        msg: Message,
-        writer: &mut W,
-    ) -> Result<u64, ProtocolError> {
-        let mut frame = self.encode_message_async(msg).await?;
-        frame.write_to(writer).await
     }
 }
 
@@ -4276,17 +4296,52 @@ impl SslMessageEncoder {
         &self,
         msg: Message,
     ) -> Result<EncryptedMessageWithHeader, ProtocolError> {
+        let (frame, _) = self.encode_message_async_with_status(msg).await?;
+        Ok(frame)
+    }
+
+    /// Encodes and streams `msg` in bounded chunks to an async writer (e.g., `TlsStream`).
+    pub async fn write_message<W: AsyncWrite + Unpin>(
+        &self,
+        msg: Message,
+        writer: &mut W,
+    ) -> Result<u64, ProtocolError> {
+        let (written, _) = self.write_message_with_body_status(msg, writer).await?;
+        Ok(written)
+    }
+
+    /// Encodes and streams `msg` in bounded chunks to an async writer, also reporting whether a
+    /// `ResponseMessage` body failed pre-flight validation and was rewritten into a wire
+    /// failure response (`ChunkFetchFailure` / `RpcFailure`).
+    pub(crate) async fn write_message_with_body_status<W: AsyncWrite + Unpin>(
+        &self,
+        msg: Message,
+        writer: &mut W,
+    ) -> Result<(u64, Option<String>), ProtocolError> {
+        let (mut frame, body_error) = self.encode_message_async_with_status(msg).await?;
+        let written = frame.write_to(writer).await?;
+        Ok((written, body_error))
+    }
+
+    async fn encode_message_async_with_status(
+        &self,
+        msg: Message,
+    ) -> Result<(EncryptedMessageWithHeader, Option<String>), ProtocolError> {
         if let Some(body) = msg.body() {
             if let Err(err) = validate_body_async(body).await {
                 if let Message::Response(ref resp) = msg {
-                    if let Ok(failure) = resp.create_failure_response(err.to_string()) {
-                        error!(message = %msg, error = %err, "Error preparing SSL response body; sending failure response");
+                    let err_str = err.to_string();
+                    if let Ok(failure) = resp.create_failure_response(err_str.clone()) {
+                        error!(message = %msg, error = %err_str, "Error preparing SSL response body; sending failure response");
                         let failure_msg = Message::Response(failure);
                         let header = encode_wire_header(&failure_msg, 0, self.max_frame_size)?;
-                        return Ok(EncryptedMessageWithHeader::new(
-                            header,
-                            None,
-                            self.max_encrypted_block_size,
+                        return Ok((
+                            EncryptedMessageWithHeader::new(
+                                header,
+                                None,
+                                self.max_encrypted_block_size,
+                            ),
+                            Some(err_str),
                         ));
                     }
                 }
@@ -4297,21 +4352,10 @@ impl SslMessageEncoder {
         let body_size = msg.body().map_or(0, ManagedBuffer::size);
         let header = encode_wire_header(&msg, body_size, self.max_frame_size)?;
         let body = msg.into_body().filter(|b| !b.is_empty());
-        Ok(EncryptedMessageWithHeader::new(
-            header,
-            body,
-            self.max_encrypted_block_size,
+        Ok((
+            EncryptedMessageWithHeader::new(header, body, self.max_encrypted_block_size),
+            None,
         ))
-    }
-
-    /// Encodes and streams `msg` in bounded chunks to an async writer (e.g., `TlsStream`).
-    pub async fn write_message<W: AsyncWrite + Unpin>(
-        &self,
-        msg: Message,
-        writer: &mut W,
-    ) -> Result<u64, ProtocolError> {
-        let mut frame = self.encode_message_async(msg).await?;
-        frame.write_to(writer).await
     }
 }
 

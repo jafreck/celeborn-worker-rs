@@ -1733,6 +1733,47 @@ impl TransportClient {
             })
     }
 
+    /// Enqueues an arbitrary protocol [`Message`] (non-blocking) and invokes `on_complete` once
+    /// the frame has been encoded, written, and flushed to the underlying stream (or failed /
+    /// closed).
+    pub fn send_message_with_callback<F>(
+        &self,
+        message: Message,
+        on_complete: F,
+    ) -> OutboundWriteHandle
+    where
+        F: FnOnce(Result<(), String>) + Send + 'static,
+    {
+        let handle = OutboundWriteHandle::new();
+        self.enqueue_item_nonblocking(OutboundItem {
+            message,
+            cancel_handle: Some(handle.clone()),
+            on_complete: Some(Box::new(on_complete)),
+        });
+        handle
+    }
+
+    /// Enqueues an arbitrary protocol [`Message`], awaiting bounded queue backpressure, and
+    /// invokes `on_complete` once the frame has been encoded, written, and flushed to the
+    /// underlying stream (or failed / closed).
+    pub async fn send_message_async_with_callback<F>(
+        &self,
+        message: Message,
+        on_complete: F,
+    ) -> OutboundWriteHandle
+    where
+        F: FnOnce(Result<(), String>) + Send + 'static,
+    {
+        let handle = OutboundWriteHandle::new();
+        self.enqueue_item_async(OutboundItem {
+            message,
+            cancel_handle: Some(handle.clone()),
+            on_complete: Some(Box::new(on_complete)),
+        })
+        .await;
+        handle
+    }
+
     fn enqueue_item_nonblocking(&self, item: OutboundItem) {
         if !self.is_active() {
             let msg = format!(
@@ -2493,7 +2534,8 @@ async fn run_writer_loop<W>(
                     }
                 }
 
-                let mut written_items: Vec<OutboundItem> = Vec::with_capacity(batch.len());
+                let mut written_items: Vec<(OutboundItem, Option<String>)> =
+                    Vec::with_capacity(batch.len());
                 let mut write_error: Option<String> = None;
 
                 let mut drain = batch.drain(..);
@@ -2508,13 +2550,17 @@ async fn run_writer_loop<W>(
                     }
                     let msg = item.message.clone();
                     let write_res = if is_tls {
-                        ssl_encoder.write_message(msg, &mut writer).await
+                        ssl_encoder
+                            .write_message_with_body_status(msg, &mut writer)
+                            .await
                     } else {
-                        plain_encoder.write_message(msg, &mut writer).await
+                        plain_encoder
+                            .write_message_with_body_status(msg, &mut writer)
+                            .await
                     };
                     match write_res {
-                        Ok(_) => {
-                            written_items.push(item);
+                        Ok((_, body_error)) => {
+                            written_items.push((item, body_error));
                         }
                         Err(err) => {
                             let err_str = err.to_string();
@@ -2529,7 +2575,7 @@ async fn run_writer_loop<W>(
                 }
 
                 if let Some(err_str) = write_error {
-                    for item in written_items {
+                    for (item, _) in written_items {
                         item.complete_err(err_str.clone());
                     }
                     inner.mark_closed();
@@ -2539,15 +2585,19 @@ async fn run_writer_loop<W>(
                 if !written_items.is_empty() {
                     if let Err(err) = writer.flush().await {
                         let err_str = err.to_string();
-                        for item in written_items {
+                        for (item, _) in written_items {
                             item.complete_err(err_str.clone());
                         }
                         inner.mark_closed();
                         break;
                     }
                     inner.touch_activity();
-                    for item in written_items {
-                        item.complete_ok();
+                    for (item, body_error) in written_items {
+                        if let Some(err_str) = body_error {
+                            item.complete_err(err_str);
+                        } else {
+                            item.complete_ok();
+                        }
                     }
                 }
             }
