@@ -7,3 +7,8 @@ pub mod master_client;
 pub mod netty_rpc_env;
 pub mod rpc_core;
 pub mod secret_registry;
+
+pub use java_serde::{
+    DeserializationLimits, JavaSerdeError, JavaSerializer, JavaStackTraceElement, JavaThrowable,
+    RpcWireMessage, JAVA_STREAM_HEADER, STREAM_MAGIC, STREAM_VERSION,
+};
