@@ -32,15 +32,42 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
-/// Default maximum direct memory budget (1 GiB) when neither explicit options,
-/// `celeborn.worker.directMemory.maxSize`, nor `CELEBORN_WORKER_OFFHEAP_MEMORY` is configured.
-pub const DEFAULT_MAX_DIRECT_MEMORY: i64 = 1024 * 1024 * 1024;
+/// Default maximum direct memory budget (64 MiB) when neither explicit options,
+/// `celeborn.worker.directMemory.maxSize`, `CELEBORN_WORKER_OFFHEAP_MEMORY`, nor
+/// `-XX:MaxDirectMemorySize` in JVM option environment variables is configured.
+pub const DEFAULT_MAX_DIRECT_MEMORY: i64 = 64 * 1024 * 1024;
 
 /// Optional configuration key for overriding maximum direct memory in pure-Rust deployments.
 pub const WORKER_DIRECT_MEMORY_MAX_SIZE_KEY: &str = "celeborn.worker.directMemory.maxSize";
 
+/// Alternative configuration keys recognized for worker maximum direct memory.
+const WORKER_DIRECT_MEMORY_CONF_KEYS: &[&str] = &[
+    WORKER_DIRECT_MEMORY_MAX_SIZE_KEY,
+    "celeborn.worker.maxDirectMemory",
+    "celeborn.worker.directMemory.size",
+    "celeborn.worker.offheap.memory",
+];
+
 /// Environment variable matching Celeborn's worker startup script (`CELEBORN_WORKER_OFFHEAP_MEMORY`).
 pub const WORKER_OFFHEAP_MEMORY_ENV: &str = "CELEBORN_WORKER_OFFHEAP_MEMORY";
+
+/// Direct byte-size environment variables recognized for worker maximum direct memory.
+const WORKER_DIRECT_MEMORY_SIZE_ENVS: &[&str] = &[
+    WORKER_OFFHEAP_MEMORY_ENV,
+    "CELEBORN_WORKER_MAX_DIRECT_MEMORY",
+    "CELEBORN_MAX_DIRECT_MEMORY",
+    "CELEBORN_WORKER_DIRECT_MEMORY",
+];
+
+/// JVM option environment variables checked for `-XX:MaxDirectMemorySize=<size>`.
+const WORKER_DIRECT_MEMORY_JAVA_OPTS_ENVS: &[&str] = &[
+    "CELEBORN_WORKER_JAVA_OPTS",
+    "CELEBORN_JAVA_OPTS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JAVA_OPTS",
+];
 
 /// Default maximum number of pending [`ReadBufferRequest`]s buffered in [`ReadBufferDispatcher`].
 pub const DEFAULT_MAX_READ_BUFFER_REQUESTS: usize = 65_536;
@@ -2749,19 +2776,63 @@ fn validate_ratio(name: &str, value: f64) -> MemoryResult<()> {
 }
 
 fn resolve_max_direct_memory(conf: &CelebornConf, explicit: Option<i64>) -> MemoryResult<i64> {
+    resolve_max_direct_memory_with_env(conf, explicit, |k| std::env::var(k).ok())
+}
+
+fn resolve_max_direct_memory_with_env<F>(
+    conf: &CelebornConf,
+    explicit: Option<i64>,
+    getenv: F,
+) -> MemoryResult<i64>
+where
+    F: Fn(&str) -> Option<String>,
+{
     if let Some(v) = explicit {
         return Ok(v);
     }
-    if let Some(raw) = conf.get_option(WORKER_DIRECT_MEMORY_MAX_SIZE_KEY) {
-        return JavaUtils::byte_string_as_bytes(&raw).map_err(MemoryError::Conf);
+    for key in WORKER_DIRECT_MEMORY_CONF_KEYS {
+        if let Some(raw) = conf.get_option(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return JavaUtils::byte_string_as_bytes(trimmed).map_err(MemoryError::Conf);
+            }
+        }
     }
-    if let Ok(raw) = std::env::var(WORKER_OFFHEAP_MEMORY_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return JavaUtils::byte_string_as_bytes(trimmed).map_err(MemoryError::Conf);
+    for env_key in WORKER_DIRECT_MEMORY_SIZE_ENVS {
+        if let Some(raw) = getenv(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return JavaUtils::byte_string_as_bytes(trimmed).map_err(MemoryError::Conf);
+            }
+        }
+    }
+    for env_key in WORKER_DIRECT_MEMORY_JAVA_OPTS_ENVS {
+        if let Some(raw) = getenv(env_key) {
+            if let Some(bytes) = parse_max_direct_memory_from_java_opts(&raw)? {
+                return Ok(bytes);
+            }
         }
     }
     Ok(DEFAULT_MAX_DIRECT_MEMORY)
+}
+
+fn parse_max_direct_memory_from_java_opts(opts: &str) -> MemoryResult<Option<i64>> {
+    const PREFIX: &str = "-xx:maxdirectmemorysize=";
+    let mut resolved: Option<i64> = None;
+    for raw_token in opts.split_whitespace() {
+        let token = raw_token.trim_matches(|c| c == '"' || c == '\'');
+        if token.len() > PREFIX.len() && token[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            let size_str = token[PREFIX.len()..].trim();
+            if size_str.is_empty() {
+                continue;
+            }
+            let bytes = JavaUtils::byte_string_as_bytes(size_str).map_err(MemoryError::Conf)?;
+            if bytes > 0 {
+                resolved = Some(bytes);
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 fn decrement_atomic_clamped(counter: &AtomicI64, delta: i64) {
@@ -3855,5 +3926,61 @@ mod tests {
 
         mm.close();
         assert!(mm.is_closed());
+    }
+
+    #[test]
+    fn test_resolve_max_direct_memory_from_java_opts_and_conf() {
+        let conf = CelebornConf::new();
+
+        // Fallback default when nothing is set.
+        assert_eq!(
+            resolve_max_direct_memory_with_env(&conf, None, |_| None).unwrap(),
+            DEFAULT_MAX_DIRECT_MEMORY
+        );
+
+        // Explicit option wins over everything.
+        assert_eq!(
+            resolve_max_direct_memory_with_env(&conf, Some(128), |_| Some("64m".to_string()))
+                .unwrap(),
+            128
+        );
+
+        // JAVA_TOOL_OPTIONS / CELEBORN_WORKER_JAVA_OPTS with -XX:MaxDirectMemorySize=...
+        let bytes = resolve_max_direct_memory_with_env(&conf, None, |k| match k {
+            "JAVA_TOOL_OPTIONS" => {
+                Some("-Xmx128m -XX:MaxDirectMemorySize=64m -Dfoo=bar".to_string())
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(bytes, 64 * 1024 * 1024);
+
+        // Last -XX:MaxDirectMemorySize wins, matching JVM behavior.
+        let bytes = resolve_max_direct_memory_with_env(&conf, None, |k| match k {
+            "CELEBORN_WORKER_JAVA_OPTS" => {
+                Some("-XX:MaxDirectMemorySize=128m -XX:MaxDirectMemorySize=64M".to_string())
+            }
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(bytes, 64 * 1024 * 1024);
+
+        // Direct env var takes precedence over JVM opts env var.
+        let bytes = resolve_max_direct_memory_with_env(&conf, None, |k| match k {
+            "CELEBORN_WORKER_OFFHEAP_MEMORY" => Some("96m".to_string()),
+            "JAVA_TOOL_OPTIONS" => Some("-XX:MaxDirectMemorySize=64m".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(bytes, 96 * 1024 * 1024);
+
+        // Config key takes precedence over env vars.
+        set_conf(&conf, WORKER_DIRECT_MEMORY_MAX_SIZE_KEY, "48m");
+        let bytes = resolve_max_direct_memory_with_env(&conf, None, |k| match k {
+            "CELEBORN_WORKER_OFFHEAP_MEMORY" => Some("96m".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(bytes, 48 * 1024 * 1024);
     }
 }
