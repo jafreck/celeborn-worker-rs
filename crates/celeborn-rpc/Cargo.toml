@@ -1,0 +1,28 @@
+[package]
+name = "celeborn-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+celeborn-common.workspace = true
+celeborn-metrics.workspace = true
+celeborn-proto.workspace = true
+celeborn-transport.workspace = true
+
+byteorder.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

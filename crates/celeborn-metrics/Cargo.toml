@@ -1,0 +1,24 @@
+[package]
+name = "celeborn-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+celeborn-common.workspace = true
+celeborn-proto.workspace = true
+
+chrono.workspace = true
+dashmap.workspace = true
+indexmap.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
