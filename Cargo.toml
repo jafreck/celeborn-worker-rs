@@ -37,7 +37,6 @@ base64 = "0.22"
 byteorder = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
 crc = "3"
 dashmap = "6"
 dns-lookup = "2"
