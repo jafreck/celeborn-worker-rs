@@ -10,3 +10,10 @@ pub mod remote;
 pub mod sorter;
 pub mod storage_manager;
 pub mod tier_writer;
+
+pub use recovery_db::{
+    CommittedFileInfoSaverHandle, CommittedFileInfoSnapshot, CommittedFileInfoStore, DBBackend,
+    DBIterator, DBProvider, DeleteFailureOutcome, MetadataMetrics, MetadataMetricsSource,
+    RecoveryDbError, RecoveryDbResult, RedbIterator, RedbStore, ShuffleRecoverHelper,
+    SortedShuffleFilesStore, StoreVersion, DB,
+};
