@@ -45,7 +45,7 @@ use celeborn_proto::pb::{
     PbReadReducerPartitionEnd, PbReadReducerPartitionEndResponse, PbStreamHandler,
     PbStreamHandlerOpt, StreamType,
 };
-use celeborn_proto::{ParsedPayload, TransportMessage};
+use celeborn_proto::{ParsedPayload, TransportMessage, TransportMessageError};
 use celeborn_storage::memory::MemoryManager;
 use celeborn_storage::sorter::{PartitionFilesSorter, SorterError};
 use celeborn_storage::storage_manager::StorageManager;
@@ -888,7 +888,7 @@ impl FetchHandlerInner {
         let body = rpc_request.body.to_bytes().map_err(CelebornError::from)?;
         let tm = match TransportMessage::from_bytes(body.clone()) {
             Ok(tm) => tm,
-            Err(err) => {
+            Err(err @ TransportMessageError::UnknownMessageType(_)) => {
                 warn!(
                     error = %err,
                     remote = %remote_address_for_client(client),
@@ -900,6 +900,16 @@ impl FetchHandlerInner {
                     body,
                     callback,
                 );
+            }
+            Err(err) => {
+                warn!(
+                    request_id = rpc_request.request_id,
+                    error = %err,
+                    remote = %remote_address_for_client(client),
+                    "Failed to decode TransportMessage in FetchHandler"
+                );
+                callback.on_failure(CelebornError::celeborn_io(err.to_string()));
+                return Ok(());
             }
         };
 
@@ -949,10 +959,12 @@ impl FetchHandlerInner {
                     );
                 }
                 error!(
+                    request_id = rpc_request.request_id,
                     message_type = ?tm.message_type(),
                     error = %err,
                     "Unknown or unsupported protobuf message in FetchHandler"
                 );
+                callback.on_failure(CelebornError::celeborn_io(err.to_string()));
                 return Ok(());
             }
         };
@@ -1035,11 +1047,16 @@ impl FetchHandlerInner {
                 }
             }
             other => {
-                error!(
-                    message_type = ?other.message_type(),
+                let err = CelebornError::celeborn_io(format!(
                     "Unknown message {:?} in FetchHandler",
                     other.message_type()
+                ));
+                error!(
+                    request_id = rpc_request.request_id,
+                    message_type = ?other.message_type(),
+                    "{err}"
                 );
+                callback.on_failure(err);
                 Ok(())
             }
         }
@@ -1056,10 +1073,14 @@ impl FetchHandlerInner {
             Ok(msg) => msg,
             Err(err) => {
                 error!(
+                    request_id = rpc_request_id,
                     error = %err,
                     remote = %remote_address_for_client(client),
                     "Catch an error when handle legacy rpc message."
                 );
+                callback.on_failure(CelebornError::celeborn_io(format!(
+                    "Failed to decode legacy RPC message: {err}"
+                )));
                 return Ok(());
             }
         };
@@ -1100,11 +1121,16 @@ impl FetchHandlerInner {
                 )
             }
             other => {
-                error!(
-                    msg_type_id = other.msg_type().id(),
+                let err = CelebornError::celeborn_io(format!(
                     "Received an unknown message type id: {}",
                     other.msg_type().id()
+                ));
+                error!(
+                    request_id = rpc_request_id,
+                    msg_type_id = other.msg_type().id(),
+                    "{err}"
                 );
+                callback.on_failure(err);
                 Ok(())
             }
         }
@@ -4622,14 +4648,18 @@ mod tests {
             .expect_err("unknown RequestMessage should error");
         assert!(err.to_string().contains("Unknown message type id"));
 
-        // Completely malformed RpcRequest body falls back to legacy decode and logs without panic.
-        let called = Arc::new(AtomicBool::new(false));
-        let called_c = Arc::clone(&called);
+        // Completely malformed RpcRequest body replies with RpcFailure without panicking.
+        let succeeded = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let succeeded_c = Arc::clone(&succeeded);
+        let failed_c = Arc::clone(&failed);
         let cb = rpc_callback(
             move |_| {
-                called_c.store(true, Ordering::Release);
+                succeeded_c.store(true, Ordering::Release);
             },
-            |_| {},
+            move |_| {
+                failed_c.store(true, Ordering::Release);
+            },
         );
         let garbage = RpcRequest::new(
             1,
@@ -4637,8 +4667,29 @@ mod tests {
         );
         handler
             .receive_with_callback(&client, RequestMessage::RpcRequest(garbage), cb)
-            .expect("garbage legacy RPC should not panic");
-        assert!(!called.load(Ordering::Acquire));
+            .expect("garbage RPC should not panic");
+        assert!(!succeeded.load(Ordering::Acquire));
+        assert!(failed.load(Ordering::Acquire));
+
+        // Truncated TransportMessage payload replies with RpcFailure without panicking.
+        let truncated_failed = Arc::new(AtomicBool::new(false));
+        let truncated_failed_c = Arc::clone(&truncated_failed);
+        let cb2 = rpc_callback(
+            |_| panic!("truncated TransportMessage must not succeed"),
+            move |_| {
+                truncated_failed_c.store(true, Ordering::Release);
+            },
+        );
+        let mut truncated_payload = Vec::new();
+        truncated_payload.extend_from_slice(&(ProtoMessageType::OpenStream as i32).to_be_bytes());
+        truncated_payload.extend_from_slice(&4i32.to_be_bytes());
+        truncated_payload.extend_from_slice(&[0x01, 0x02]);
+        let truncated =
+            RpcRequest::new(2, ManagedBuffer::from_bytes(Bytes::from(truncated_payload)));
+        handler
+            .receive_with_callback(&client, RequestMessage::RpcRequest(truncated), cb2)
+            .expect("truncated TransportMessage should not panic");
+        assert!(truncated_failed.load(Ordering::Acquire));
 
         // Direct PbReadReducerPartitionEnd with BytesMut check ensures no unused imports.
         let _tmp = BytesMut::new();
