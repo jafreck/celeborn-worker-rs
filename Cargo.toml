@@ -38,7 +38,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "h
 indexmap = { version = "2", features = ["serde"] }
 md-5 = "0.11"
 once_cell = "1"
-p12-keystore = "0.2"
+p12-keystore = "0.4"
 parking_lot = "0.13"
 percent-encoding = "2"
 prost = "0.14"

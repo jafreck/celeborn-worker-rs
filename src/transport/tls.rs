@@ -23,7 +23,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use p12_keystore::{
     Certificate as P12Certificate, EncryptionAlgorithm, KeyStore as P12KeyStore, KeyStoreEntry,
-    MacAlgorithm, PrivateKeyChain,
+    MacAlgorithm, Pkcs12ImportPolicy, PrivateKey as P12PrivateKey, PrivateKeyChain,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
@@ -306,15 +306,17 @@ pub fn load_keystore_from_bytes(
     }
 
     let primary_pass = store_password.unwrap_or("");
-    let ks = match P12KeyStore::from_pkcs12(bytes, primary_pass) {
+    let ks = match P12KeyStore::from_pkcs12(bytes, primary_pass, Pkcs12ImportPolicy::Strict) {
         Ok(ks) => ks,
         Err(first_err) => {
             if let Some(kp) = key_password.filter(|&kp| kp != primary_pass) {
-                P12KeyStore::from_pkcs12(bytes, kp).map_err(|e| TlsError::KeyStoreLoad {
-                    path: None,
-                    message: format!(
-                        "failed to parse PKCS#12 keystore: {e} (initial error: {first_err})"
-                    ),
+                P12KeyStore::from_pkcs12(bytes, kp, Pkcs12ImportPolicy::Strict).map_err(|e| {
+                    TlsError::KeyStoreLoad {
+                        path: None,
+                        message: format!(
+                            "failed to parse PKCS#12 keystore: {e} (initial error: {first_err})"
+                        ),
+                    }
                 })?
             } else {
                 return Err(TlsError::KeyStoreLoad {
@@ -333,7 +335,7 @@ pub fn load_keystore_from_bytes(
         })?;
 
     let cert_chain: Vec<CertificateDer<'static>> = chain
-        .chain()
+        .certs()
         .iter()
         .map(|cert| CertificateDer::from(cert.as_der().to_vec()))
         .collect();
@@ -344,7 +346,7 @@ pub fn load_keystore_from_bytes(
         });
     }
 
-    let private_key = parse_private_key_der(chain.key().to_vec())?;
+    let private_key = parse_private_key_der(chain.key().as_der().to_vec())?;
     KeyMaterial::new(cert_chain, private_key)
 }
 
@@ -417,12 +419,11 @@ pub fn load_truststore_from_bytes(
         return Ok(certs);
     }
 
-    let ks = P12KeyStore::from_pkcs12(bytes, password.unwrap_or("")).map_err(|e| {
-        TlsError::TrustStoreLoad {
+    let ks = P12KeyStore::from_pkcs12(bytes, password.unwrap_or(""), Pkcs12ImportPolicy::Strict)
+        .map_err(|e| TlsError::TrustStoreLoad {
             path: None,
             message: format!("failed to parse PKCS#12 truststore: {e}"),
-        }
-    })?;
+        })?;
 
     let certs: Vec<CertificateDer<'static>> = ks
         .entries()
@@ -469,7 +470,13 @@ pub fn encode_pkcs12_keystore(
         .fill(&mut local_key_id)
         .map_err(|_| TlsError::CertificateGeneration("failed to generate random key id".into()))?;
 
-    let chain = PrivateKeyChain::new(material.private_key.secret_der(), local_key_id, p12_certs);
+    let p12_key = P12PrivateKey::from_der(material.private_key.secret_der()).map_err(|e| {
+        TlsError::KeyStoreLoad {
+            path: None,
+            message: format!("failed to encode private key for PKCS#12: {e}"),
+        }
+    })?;
+    let chain = PrivateKeyChain::new(local_key_id.as_slice(), p12_key, p12_certs);
     let mut ks = P12KeyStore::new();
     ks.add_entry(alias, KeyStoreEntry::PrivateKeyChain(chain));
     ks.writer(password)
