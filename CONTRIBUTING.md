@@ -5,7 +5,7 @@ Thank you for your interest in contributing to `celeborn-worker-rs`.
 ## Prerequisites
 
 - **Rust** `>= 1.95` (2021 edition, with `rustfmt` and `clippy`)
-- **`protoc`** (Protocol Buffers compiler, required by `prost-build`)
+- **`protoc`** is **not** required for normal builds (generated protobuf code is checked into `src/proto/generated.rs`); only install it if regenerating from `proto/TransportMessages.proto`.
 
 ## Engineering Standards
 

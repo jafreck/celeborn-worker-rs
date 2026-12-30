@@ -29,7 +29,7 @@ use crate::proto::file_meta::{
 };
 use bytes::Bytes;
 use futures::Stream;
-use once_cell::sync::OnceCell;
+use std::sync::OnceLock;
 use thiserror::Error;
 use tokio::fs::File as AsyncFile;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf, Take};
@@ -853,14 +853,14 @@ impl FileSegmentConfig {
 #[derive(Debug)]
 struct SharedFileHandle {
     path: PathBuf,
-    file: OnceCell<Arc<StdFile>>,
+    file: OnceLock<Arc<StdFile>>,
 }
 
 impl SharedFileHandle {
     fn new(path: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             path,
-            file: OnceCell::new(),
+            file: OnceLock::new(),
         })
     }
 
@@ -870,9 +870,11 @@ impl SharedFileHandle {
     }
 
     fn get_or_open(&self) -> io::Result<Arc<StdFile>> {
-        self.file
-            .get_or_try_init(|| StdFile::open(&self.path).map(Arc::new))
-            .map(Arc::clone)
+        if let Some(file) = self.file.get() {
+            return Ok(Arc::clone(file));
+        }
+        let opened = Arc::new(StdFile::open(&self.path)?);
+        Ok(Arc::clone(self.file.get_or_init(|| opened)))
     }
 }
 

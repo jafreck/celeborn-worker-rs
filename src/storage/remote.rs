@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use chrono::Utc;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
 use parking_lot::RwLock;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RANGE};
 use reqwest::{Client as HttpClient, Method, StatusCode as HttpStatusCode};
@@ -694,7 +694,7 @@ pub type S3MultipartUploadHandlerSharedState = S3Client;
 impl S3Client {
     /// Builds an [`S3Client`] from an extracted [`S3ClientConfig`].
     ///
-    /// Strictly uses `rustls` TLS (`reqwest::ClientBuilder::use_rustls_tls`).
+    /// Strictly uses `rustls` TLS (`reqwest::ClientBuilder::tls_backend_rustls`).
     pub fn from_config(config: S3ClientConfig) -> RemoteStorageResult<Self> {
         if config.bucket.trim().is_empty() {
             return Err(RemoteStorageError::InvalidConfig(
@@ -735,7 +735,7 @@ impl S3Client {
             .unwrap_or(DEFAULT_S3_MAX_IDLE_PER_HOST);
 
         let mut builder = HttpClient::builder()
-            .use_rustls_tls()
+            .tls_backend_rustls()
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
             .timeout(Duration::from_millis(request_timeout_ms))
             .pool_max_idle_per_host(max_idle)
@@ -980,9 +980,9 @@ impl S3Client {
         let (url, canonical_uri, canonical_query, host_header) =
             self.build_request_target(key, query)?;
         let payload_sha256 = sha256_hex(&body);
-        let now = Utc::now();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let now = Timestamp::now();
+        let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.strftime("%Y%m%d").to_string();
 
         let mut req_headers = HeaderMap::new();
         req_headers.insert(

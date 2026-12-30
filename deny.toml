@@ -5,9 +5,7 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is still pulled transitively by hdfs-native 0.12; revisit after upgrading hdfs-native to 0.16+ and migrating direct usages" },
-]
+ignore = []
 
 [licenses]
 version = 2

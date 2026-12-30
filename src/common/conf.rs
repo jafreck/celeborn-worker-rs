@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use crate::proto::domain::{StorageInfo, StorageType};
 use dashmap::DashMap;
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 use tracing::{error, warn};
 
 use crate::common::config_entry::{
@@ -281,16 +281,16 @@ impl WorkerBaseDir {
 // Path, HostPort, and Key=Value Helpers (matching Utils.scala)
 // ---------------------------------------------------------------------------
 
-static HDFS_SCHEME_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[a-zA-Z0-9]+://").expect("valid hdfs scheme regex"));
-static S3_PATH_RE: Lazy<Regex> = Lazy::new(|| {
+static HDFS_SCHEME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9]+://").expect("valid hdfs scheme regex"));
+static S3_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^s3a?://([a-z0-9][a-z0-9-]{1,61}[a-z0-9])(/.*)?$").expect("valid s3 regex")
 });
-static OSS_PATH_RE: Lazy<Regex> = Lazy::new(|| {
+static OSS_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^oss?://([a-z0-9][a-z0-9-]{1,61}[a-z0-9])(/.*)?$").expect("valid oss regex")
 });
-static METRICS_INSTANCE_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(\*|[a-zA-Z]+)\.(.+)$").expect("valid metrics instance regex"));
+static METRICS_INSTANCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\*|[a-zA-Z]+)\.(.+)$").expect("valid metrics instance regex"));
 
 /// Returns `true` if `path` matches Celeborn's compatible HDFS URI pattern
 /// (`^(?!s3://)(?!s3a://)(?!oss://)[a-zA-Z0-9]+://.*`).
@@ -603,60 +603,61 @@ struct AlternateConfig {
     translator: Option<crate::common::config_entry::AlternativeTranslator>,
 }
 
-static DEPRECATED_CONFIGS: Lazy<HashMap<&'static str, DeprecatedConfig>> = Lazy::new(|| {
-    let items = [
-        DeprecatedConfig {
-            key: "celeborn.worker.storage.baseDir.prefix",
-            version: "0.4.0",
-            deprecation_message: "Please use celeborn.worker.storage.dirs",
-        },
-        DeprecatedConfig {
-            key: "celeborn.worker.storage.baseDir.number",
-            version: "0.4.0",
-            deprecation_message: "Please use celeborn.worker.storage.dirs",
-        },
-        DeprecatedConfig {
-            key: "celeborn.client.spark.shuffle.forceFallback.enabled",
-            version: "0.5.0",
-            deprecation_message: "Please use celeborn.client.spark.shuffle.fallback.policy",
-        },
-        DeprecatedConfig {
-            key: "celeborn.shuffle.forceFallback.enabled",
-            version: "0.5.0",
-            deprecation_message: "Please use celeborn.client.spark.shuffle.fallback.policy",
-        },
-        DeprecatedConfig {
-            key: "celeborn.worker.congestionControl.low.watermark",
-            version: "0.6.0",
-            deprecation_message:
-                "Please use celeborn.worker.congestionControl.diskBuffer.low.watermark",
-        },
-        DeprecatedConfig {
-            key: "celeborn.worker.congestionControl.high.watermark",
-            version: "0.6.0",
-            deprecation_message:
-                "Please use celeborn.worker.congestionControl.diskBuffer.high.watermark",
-        },
-        DeprecatedConfig {
-            key: "celeborn.quota.identity.provider",
-            version: "0.6.0",
-            deprecation_message: "Please use celeborn.identity.provider",
-        },
-        DeprecatedConfig {
-            key: "celeborn.quota.identity.user-specific.tenant",
-            version: "0.6.0",
-            deprecation_message: "Please use celeborn.identity.user-specific.tenant",
-        },
-        DeprecatedConfig {
-            key: "celeborn.quota.identity.user-specific.userName",
-            version: "0.6.0",
-            deprecation_message: "Please use celeborn.identity.user-specific.userName",
-        },
-    ];
-    items.into_iter().map(|c| (c.key, c)).collect()
-});
+static DEPRECATED_CONFIGS: LazyLock<HashMap<&'static str, DeprecatedConfig>> =
+    LazyLock::new(|| {
+        let items = [
+            DeprecatedConfig {
+                key: "celeborn.worker.storage.baseDir.prefix",
+                version: "0.4.0",
+                deprecation_message: "Please use celeborn.worker.storage.dirs",
+            },
+            DeprecatedConfig {
+                key: "celeborn.worker.storage.baseDir.number",
+                version: "0.4.0",
+                deprecation_message: "Please use celeborn.worker.storage.dirs",
+            },
+            DeprecatedConfig {
+                key: "celeborn.client.spark.shuffle.forceFallback.enabled",
+                version: "0.5.0",
+                deprecation_message: "Please use celeborn.client.spark.shuffle.fallback.policy",
+            },
+            DeprecatedConfig {
+                key: "celeborn.shuffle.forceFallback.enabled",
+                version: "0.5.0",
+                deprecation_message: "Please use celeborn.client.spark.shuffle.fallback.policy",
+            },
+            DeprecatedConfig {
+                key: "celeborn.worker.congestionControl.low.watermark",
+                version: "0.6.0",
+                deprecation_message:
+                    "Please use celeborn.worker.congestionControl.diskBuffer.low.watermark",
+            },
+            DeprecatedConfig {
+                key: "celeborn.worker.congestionControl.high.watermark",
+                version: "0.6.0",
+                deprecation_message:
+                    "Please use celeborn.worker.congestionControl.diskBuffer.high.watermark",
+            },
+            DeprecatedConfig {
+                key: "celeborn.quota.identity.provider",
+                version: "0.6.0",
+                deprecation_message: "Please use celeborn.identity.provider",
+            },
+            DeprecatedConfig {
+                key: "celeborn.quota.identity.user-specific.tenant",
+                version: "0.6.0",
+                deprecation_message: "Please use celeborn.identity.user-specific.tenant",
+            },
+            DeprecatedConfig {
+                key: "celeborn.quota.identity.user-specific.userName",
+                version: "0.6.0",
+                deprecation_message: "Please use celeborn.identity.user-specific.userName",
+            },
+        ];
+        items.into_iter().map(|c| (c.key, c)).collect()
+    });
 
-static REMOVED_CONFIGS: Lazy<HashMap<&'static str, RemovedConfig>> = Lazy::new(|| {
+static REMOVED_CONFIGS: LazyLock<HashMap<&'static str, RemovedConfig>> = LazyLock::new(|| {
     const MASTER_ENDPOINTS_TIPS: &str = "The behavior is controlled by `celeborn.master.endpoints` now, please check the documentation for details.";
     let items = [
         RemovedConfig {
@@ -705,7 +706,7 @@ pub mod entries {
 
     // ---- Network & RPC ----
 
-    pub static NETWORK_BIND_PREFER_IP: Lazy<Arc<ConfigEntry<bool>>> = Lazy::new(|| {
+    pub static NETWORK_BIND_PREFER_IP: LazyLock<Arc<ConfigEntry<bool>>> = LazyLock::new(|| {
         Arc::new(
             build_conf("celeborn.network.bind.preferIpAddress")
                 .categories(["network"])
@@ -716,7 +717,7 @@ pub mod entries {
         )
     });
 
-    pub static NETWORK_ADVERTISE_PREFER_IP: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static NETWORK_ADVERTISE_PREFER_IP: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.network.advertise.preferIpAddress")
             .categories(["network"])
             .version("0.6.0")
@@ -724,7 +725,7 @@ pub mod entries {
             .fallback_conf(Arc::clone(&NETWORK_BIND_PREFER_IP))
     });
 
-    pub static NETWORK_WILDCARD_ADDRESS_BIND: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static NETWORK_WILDCARD_ADDRESS_BIND: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.network.bind.wildcardAddress")
             .categories(["network"])
             .version("0.6.0")
@@ -733,7 +734,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static NETWORK_TIMEOUT: Lazy<Arc<ConfigEntry<i64>>> = Lazy::new(|| {
+    pub static NETWORK_TIMEOUT: LazyLock<Arc<ConfigEntry<i64>>> = LazyLock::new(|| {
         Arc::new(
             build_conf("celeborn.network.timeout")
                 .categories(["network"])
@@ -744,7 +745,7 @@ pub mod entries {
         )
     });
 
-    pub static NETWORK_CONNECT_TIMEOUT: Lazy<Arc<ConfigEntry<i64>>> = Lazy::new(|| {
+    pub static NETWORK_CONNECT_TIMEOUT: LazyLock<Arc<ConfigEntry<i64>>> = LazyLock::new(|| {
         Arc::new(
             build_conf("celeborn.network.connect.timeout")
                 .categories(["network"])
@@ -755,17 +756,18 @@ pub mod entries {
         )
     });
 
-    pub static NETWORK_MEMORY_ALLOCATOR_ALLOW_CACHE: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.network.memory.allocator.allowCache")
-            .categories(["network"])
-            .internal()
-            .version("0.3.1")
-            .doc("When false, globally disable thread-local cache in shared allocator.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static NETWORK_MEMORY_ALLOCATOR_ALLOW_CACHE: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.network.memory.allocator.allowCache")
+                .categories(["network"])
+                .internal()
+                .version("0.3.1")
+                .doc("When false, globally disable thread-local cache in shared allocator.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static NETWORK_MEMORY_ALLOCATOR_TYPE: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static NETWORK_MEMORY_ALLOCATOR_TYPE: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.network.memory.allocator.type")
             .categories(["network"])
             .internal()
@@ -781,7 +783,7 @@ pub mod entries {
             .create_with_default(NettyMemoryAllocatorType::Pooled.name().to_string())
     });
 
-    pub static NETWORK_MEMORY_ALLOCATOR_SHARE: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static NETWORK_MEMORY_ALLOCATOR_SHARE: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.network.memory.allocator.share")
             .categories(["network"])
             .internal()
@@ -791,25 +793,27 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static NETWORK_MEMORY_ALLOCATOR_ARENAS: Lazy<OptionalConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.network.memory.allocator.numArenas")
-            .categories(["network"])
-            .version("0.3.0")
-            .doc("Number of arenas for pooled memory allocator.")
-            .int_conf()
-            .create_optional()
-    });
+    pub static NETWORK_MEMORY_ALLOCATOR_ARENAS: LazyLock<OptionalConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.network.memory.allocator.numArenas")
+                .categories(["network"])
+                .version("0.3.0")
+                .doc("Number of arenas for pooled memory allocator.")
+                .int_conf()
+                .create_optional()
+        });
 
-    pub static NETWORK_MEMORY_ALLOCATOR_VERBOSE_METRIC: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.network.memory.allocator.verbose.metric")
-            .categories(["network"])
-            .version("0.3.0")
-            .doc("Whether to enable verbose metric for pooled allocator.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static NETWORK_MEMORY_ALLOCATOR_VERBOSE_METRIC: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.network.memory.allocator.verbose.metric")
+                .categories(["network"])
+                .version("0.3.0")
+                .doc("Whether to enable verbose metric for pooled allocator.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static PORT_MAX_RETRY: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static PORT_MAX_RETRY: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.port.maxRetries")
             .categories(["network"])
             .version("0.2.0")
@@ -818,7 +822,7 @@ pub mod entries {
             .create_with_default(16)
     });
 
-    pub static RPC_IO_THREADS: Lazy<OptionalConfigEntry<i32>> = Lazy::new(|| {
+    pub static RPC_IO_THREADS: LazyLock<OptionalConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.io.threads")
             .categories(["network"])
             .version("0.2.0")
@@ -827,7 +831,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static RPC_CONNECT_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static RPC_CONNECT_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.connect.threads")
             .categories(["network"])
             .version("0.2.0")
@@ -835,7 +839,7 @@ pub mod entries {
             .create_with_default(64)
     });
 
-    pub static RPC_LOOKUP_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static RPC_LOOKUP_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.lookupTimeout")
             .categories(["network"])
             .version("0.2.0")
@@ -844,7 +848,7 @@ pub mod entries {
             .create_with_default_string("30s")
     });
 
-    pub static RPC_ASK_TIMEOUT: Lazy<Arc<ConfigEntry<i64>>> = Lazy::new(|| {
+    pub static RPC_ASK_TIMEOUT: LazyLock<Arc<ConfigEntry<i64>>> = LazyLock::new(|| {
         Arc::new(
             build_conf("celeborn.rpc.askTimeout")
                 .categories(["network"])
@@ -855,7 +859,7 @@ pub mod entries {
         )
     });
 
-    pub static RPC_RETRY_WAIT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static RPC_RETRY_WAIT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.retryWait")
             .categories(["network"])
             .version("0.5.4")
@@ -864,7 +868,7 @@ pub mod entries {
             .create_with_default_string("1s")
     });
 
-    pub static RPC_DISPATCHER_THREADS: Lazy<Arc<ConfigEntry<i32>>> = Lazy::new(|| {
+    pub static RPC_DISPATCHER_THREADS: LazyLock<Arc<ConfigEntry<i32>>> = LazyLock::new(|| {
         Arc::new(
             build_conf("celeborn.rpc.dispatcher.threads")
                 .with_alternative("celeborn.rpc.dispatcher.numThreads")
@@ -876,7 +880,7 @@ pub mod entries {
         )
     });
 
-    pub static RPC_INBOX_CAPACITY: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static RPC_INBOX_CAPACITY: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.inbox.capacity")
             .categories(["network"])
             .version("0.5.0")
@@ -889,14 +893,14 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static RPC_ROLE_DISPATCHER_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static RPC_ROLE_DISPATCHER_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<role>.rpc.dispatcher.threads")
             .categories(["network"])
             .doc("Threads number of message dispatcher event loop for roles.")
             .fallback_conf(Arc::clone(&RPC_DISPATCHER_THREADS))
     });
 
-    pub static RPC_SLOW_THRESHOLD: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static RPC_SLOW_THRESHOLD: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.slow.threshold")
             .categories(["network"])
             .version("0.6.0")
@@ -905,7 +909,7 @@ pub mod entries {
             .create_with_default_string("1s")
     });
 
-    pub static RPC_SLOW_INTERVAL: Lazy<OptionalConfigEntry<i64>> = Lazy::new(|| {
+    pub static RPC_SLOW_INTERVAL: LazyLock<OptionalConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.slow.interval")
             .categories(["network"])
             .version("0.6.0")
@@ -914,7 +918,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static RPC_SUMMARY_DUMP_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static RPC_SUMMARY_DUMP_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.rpc.dump.interval")
             .categories(["network"])
             .version("0.6.0")
@@ -923,16 +927,17 @@ pub mod entries {
             .create_with_default_string("60s")
     });
 
-    pub static ENDPOINT_VERIFIER_SEPARATE_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.rpc.RpcEndpointVerifier.separate.enabled")
+    pub static ENDPOINT_VERIFIER_SEPARATE_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.rpc.RpcEndpointVerifier.separate.enabled")
             .categories(["network"])
             .version("0.7.0")
             .doc("Whether to enable dispatcher to process RpcEndpointVerifier requests separately.")
             .boolean_conf()
             .create_with_default(true)
-    });
+        });
 
-    pub static MAX_DEFAULT_NETTY_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static MAX_DEFAULT_NETTY_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.io.maxDefaultNettyThreads")
             .categories(["network"])
             .version("0.3.2")
@@ -941,18 +946,19 @@ pub mod entries {
             .create_with_default(64)
     });
 
-    pub static MAX_CHUNKS_BEING_TRANSFERRED: Lazy<OptionalConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.shuffle.io.maxChunksBeingTransferred")
-            .categories(["network"])
-            .version("0.2.0")
-            .doc("Max number of chunks allowed to be transferred simultaneously.")
-            .long_conf()
-            .create_optional()
-    });
+    pub static MAX_CHUNKS_BEING_TRANSFERRED: LazyLock<OptionalConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.shuffle.io.maxChunksBeingTransferred")
+                .categories(["network"])
+                .version("0.2.0")
+                .doc("Max number of chunks allowed to be transferred simultaneously.")
+                .long_conf()
+                .create_optional()
+        });
 
     // ---- Per-module Transport Configs ----
 
-    pub static NETWORK_IO_MODE: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static NETWORK_IO_MODE: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.mode")
             .categories(["network"])
             .doc("EventLoop backend: NIO, EPOLL, KQUEUE.")
@@ -966,7 +972,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static NETWORK_IO_PREFER_DIRECT_BUFS: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static NETWORK_IO_PREFER_DIRECT_BUFS: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.preferDirectBufs")
             .categories(["network"])
             .doc("Whether to prefer off-heap byte buffers.")
@@ -974,29 +980,30 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static NETWORK_IO_CONNECT_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static NETWORK_IO_CONNECT_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.connectTimeout")
             .categories(["network"])
             .doc("Socket connect timeout.")
             .fallback_conf(Arc::clone(&NETWORK_CONNECT_TIMEOUT))
     });
 
-    pub static NETWORK_IO_CONNECTION_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static NETWORK_IO_CONNECTION_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.connectionTimeout")
             .categories(["network"])
             .doc("Connection active timeout.")
             .fallback_conf(Arc::clone(&NETWORK_TIMEOUT))
     });
 
-    pub static NETWORK_IO_NUM_CONNECTIONS_PER_PEER: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.<module>.io.numConnectionsPerPeer")
-            .categories(["network"])
-            .doc("Number of concurrent connections between two nodes.")
-            .int_conf()
-            .create_with_default(1)
-    });
+    pub static NETWORK_IO_NUM_CONNECTIONS_PER_PEER: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.<module>.io.numConnectionsPerPeer")
+                .categories(["network"])
+                .doc("Number of concurrent connections between two nodes.")
+                .int_conf()
+                .create_with_default(1)
+        });
 
-    pub static NETWORK_IO_BACKLOG: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static NETWORK_IO_BACKLOG: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.backLog")
             .categories(["network"])
             .doc("Requested maximum length of incoming connection queue.")
@@ -1004,7 +1011,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static NETWORK_IO_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static NETWORK_IO_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.threads")
             .categories(["network"])
             .doc("Default number of threads used in server and client thread pool.")
@@ -1012,7 +1019,7 @@ pub mod entries {
             .create_with_default(8)
     });
 
-    pub static NETWORK_IO_SERVER_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static NETWORK_IO_SERVER_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.serverThreads")
             .categories(["network"])
             .doc("Number of threads used in server thread pool (0 = 2x cores).")
@@ -1020,7 +1027,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static NETWORK_IO_CLIENT_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static NETWORK_IO_CLIENT_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.clientThreads")
             .categories(["network"])
             .doc("Number of threads used in client thread pool (0 = 2x cores).")
@@ -1028,8 +1035,8 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static NETWORK_IO_CLIENT_CONFLICT_AVOID_CHOOSER_ENABLE: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static NETWORK_IO_CLIENT_CONFLICT_AVOID_CHOOSER_ENABLE: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.<module>.io.conflictAvoidChooser.enable")
                 .categories(["network"])
                 .version("0.5.4")
@@ -1038,7 +1045,7 @@ pub mod entries {
                 .create_with_default(false)
         });
 
-    pub static NETWORK_IO_RECEIVE_BUFFER: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static NETWORK_IO_RECEIVE_BUFFER: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.receiveBuffer")
             .categories(["network"])
             .version("0.2.0")
@@ -1047,7 +1054,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static NETWORK_IO_SEND_BUFFER: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static NETWORK_IO_SEND_BUFFER: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.sendBuffer")
             .categories(["network"])
             .version("0.2.0")
@@ -1056,7 +1063,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static NETWORK_IO_MAX_RETRIES: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static NETWORK_IO_MAX_RETRIES: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.maxRetries")
             .categories(["network"])
             .doc("Max number of IO retries per request.")
@@ -1064,7 +1071,7 @@ pub mod entries {
             .create_with_default(3)
     });
 
-    pub static NETWORK_IO_RETRY_WAIT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static NETWORK_IO_RETRY_WAIT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.retryWait")
             .categories(["network"])
             .version("0.2.0")
@@ -1073,7 +1080,7 @@ pub mod entries {
             .create_with_default_string("5s")
     });
 
-    pub static NETWORK_IO_LAZY_FD: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static NETWORK_IO_LAZY_FD: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.lazyFD")
             .categories(["network"])
             .doc("Whether to initialize file descriptors lazily.")
@@ -1081,18 +1088,19 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static NETWORK_IO_STORAGE_MEMORY_MAP_THRESHOLD: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.<module>.storage.memoryMapThreshold")
-            .with_alternative("celeborn.storage.memoryMapThreshold")
-            .categories(["network"])
-            .internal()
-            .version("0.3.0")
-            .doc("Minimum block size threshold for memory mapping.")
-            .bytes_conf(ByteUnit::Byte)
-            .create_with_default_string("2m")
-    });
+    pub static NETWORK_IO_STORAGE_MEMORY_MAP_THRESHOLD: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.<module>.storage.memoryMapThreshold")
+                .with_alternative("celeborn.storage.memoryMapThreshold")
+                .categories(["network"])
+                .internal()
+                .version("0.3.0")
+                .doc("Minimum block size threshold for memory mapping.")
+                .bytes_conf(ByteUnit::Byte)
+                .create_with_default_string("2m")
+        });
 
-    pub static NETWORK_IO_SASL_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static NETWORK_IO_SASL_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.io.saslTimeout")
             .categories(["network"])
             .version("0.5.0")
@@ -1101,7 +1109,7 @@ pub mod entries {
             .create_with_default_string("30s")
     });
 
-    pub static PUSH_TIMEOUT_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static PUSH_TIMEOUT_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.push.timeoutCheck.interval")
             .categories(["network"])
             .version("0.3.0")
@@ -1110,7 +1118,7 @@ pub mod entries {
             .create_with_default_string("5s")
     });
 
-    pub static PUSH_TIMEOUT_CHECK_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static PUSH_TIMEOUT_CHECK_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.push.timeoutCheck.threads")
             .categories(["network"])
             .version("0.3.0")
@@ -1119,7 +1127,7 @@ pub mod entries {
             .create_with_default(4)
     });
 
-    pub static FETCH_TIMEOUT_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static FETCH_TIMEOUT_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.fetch.timeoutCheck.interval")
             .categories(["network"])
             .version("0.3.0")
@@ -1128,7 +1136,7 @@ pub mod entries {
             .create_with_default_string("5s")
     });
 
-    pub static FETCH_TIMEOUT_CHECK_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static FETCH_TIMEOUT_CHECK_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.fetch.timeoutCheck.threads")
             .categories(["network"])
             .version("0.3.0")
@@ -1137,7 +1145,7 @@ pub mod entries {
             .create_with_default(4)
     });
 
-    pub static CHANNEL_HEARTBEAT_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static CHANNEL_HEARTBEAT_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.<module>.heartbeat.interval")
             .with_alternative("celeborn.client.heartbeat.interval")
             .categories(["network"])
@@ -1149,7 +1157,7 @@ pub mod entries {
 
     // ---- TLS / SSL ----
 
-    pub static SSL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static SSL_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.enabled")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1158,7 +1166,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static SSL_PROTOCOL: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static SSL_PROTOCOL: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.protocol")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1167,7 +1175,7 @@ pub mod entries {
             .create_with_default("TLSv1.2".to_string())
     });
 
-    pub static SSL_ENABLED_CIPHERS: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static SSL_ENABLED_CIPHERS: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.enabledAlgorithms")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1176,7 +1184,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static SSL_KEY_STORE: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static SSL_KEY_STORE: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.keyStore")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1185,16 +1193,17 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static SSL_KEY_STORE_PASSWORD: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.ssl.<module>.keyStorePassword")
-            .categories(["network", "ssl"])
-            .version("0.5.0")
-            .doc("Password for the TLS key store.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static SSL_KEY_STORE_PASSWORD: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.ssl.<module>.keyStorePassword")
+                .categories(["network", "ssl"])
+                .version("0.5.0")
+                .doc("Password for the TLS key store.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static SSL_TRUST_STORE: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static SSL_TRUST_STORE: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.trustStore")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1203,41 +1212,44 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static SSL_TRUST_STORE_PASSWORD: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.ssl.<module>.trustStorePassword")
-            .categories(["network", "ssl"])
-            .version("0.5.0")
-            .doc("Password for the TLS trust store.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static SSL_TRUST_STORE_PASSWORD: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.ssl.<module>.trustStorePassword")
+                .categories(["network", "ssl"])
+                .version("0.5.0")
+                .doc("Password for the TLS trust store.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static SSL_TRUST_STORE_RELOADING_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.ssl.<module>.trustStoreReloadingEnabled")
-            .categories(["network", "ssl"])
-            .version("0.5.0")
-            .doc("Whether the trust store should be reloaded periodically.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static SSL_TRUST_STORE_RELOADING_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.ssl.<module>.trustStoreReloadingEnabled")
+                .categories(["network", "ssl"])
+                .version("0.5.0")
+                .doc("Whether the trust store should be reloaded periodically.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static SSL_TRUST_STORE_RELOAD_INTERVAL_MS: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.ssl.<module>.trustStoreReloadIntervalMs")
-            .categories(["network", "ssl"])
-            .version("0.5.0")
-            .doc("Interval at which the trust store should be reloaded (ms).")
-            .time_conf(TimeUnit::Milliseconds)
-            .check_value(
-                |&p| p > 0 && p <= i64::from(i32::MAX),
-                format!(
-                    "Invalid trustStoreReloadIntervalMs, must be a positive number up to {}",
-                    i32::MAX
-                ),
-            )
-            .create_with_default_string("10s")
-    });
+    pub static SSL_TRUST_STORE_RELOAD_INTERVAL_MS: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.ssl.<module>.trustStoreReloadIntervalMs")
+                .categories(["network", "ssl"])
+                .version("0.5.0")
+                .doc("Interval at which the trust store should be reloaded (ms).")
+                .time_conf(TimeUnit::Milliseconds)
+                .check_value(
+                    |&p| p > 0 && p <= i64::from(i32::MAX),
+                    format!(
+                        "Invalid trustStoreReloadIntervalMs, must be a positive number up to {}",
+                        i32::MAX
+                    ),
+                )
+                .create_with_default_string("10s")
+        });
 
-    pub static MAX_SSL_ENCRYPTED_BLOCK_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static MAX_SSL_ENCRYPTED_BLOCK_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.maxEncryptedBlockSize")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1254,7 +1266,7 @@ pub mod entries {
             .create_with_default_string("64k")
     });
 
-    pub static AUTO_SSL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static AUTO_SSL_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.autoSslEnabled")
             .categories(["network", "ssl"])
             .version("0.5.0")
@@ -1264,7 +1276,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static SSL_HANDSHAKE_TIMEOUT_MS: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static SSL_HANDSHAKE_TIMEOUT_MS: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.ssl.<module>.sslHandshakeTimeoutMs")
             .categories(["network", "ssl"])
             .version("0.5.4")
@@ -1282,7 +1294,7 @@ pub mod entries {
 
     // ---- Auth, Internal Port, Serializer Security ----
 
-    pub static INTERNAL_PORT_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static INTERNAL_PORT_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.internal.port.enabled")
             .categories(["master", "worker"])
             .version("0.5.0")
@@ -1291,7 +1303,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static AUTH_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static AUTH_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.auth.enabled")
             .categories(["auth"])
             .version("0.5.0")
@@ -1300,30 +1312,32 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_APPLICATION_REGISTRY_CACHE_SIZE: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.applicationRegistry.cache.size")
-            .categories(["worker", "auth"])
-            .version("0.5.0")
-            .doc("Cache size of the application registry on Workers.")
-            .int_conf()
-            .create_with_default(10000)
-    });
+    pub static WORKER_APPLICATION_REGISTRY_CACHE_SIZE: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.applicationRegistry.cache.size")
+                .categories(["worker", "auth"])
+                .version("0.5.0")
+                .doc("Cache size of the application registry on Workers.")
+                .int_conf()
+                .create_with_default(10000)
+        });
 
-    pub static MASTER_INTERNAL_ENDPOINTS: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(|| {
-        build_conf("celeborn.master.internal.endpoints")
-            .categories(["worker"])
-            .version("0.5.0")
-            .doc("Internal endpoints of master nodes for celeborn workers to connect.")
-            .string_conf()
-            .into_sequence()
-            .check_value(
-                |endpoints| endpoints.iter().all(|ep| parse_host_port(ep).is_ok()),
-                "Allowed pattern is: `<host1>:<port1>[,<host2>:<port2>]*`",
-            )
-            .create_with_default_string("<localhost>:8097")
-    });
+    pub static MASTER_INTERNAL_ENDPOINTS: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.master.internal.endpoints")
+                .categories(["worker"])
+                .version("0.5.0")
+                .doc("Internal endpoints of master nodes for celeborn workers to connect.")
+                .string_conf()
+                .into_sequence()
+                .check_value(
+                    |endpoints| endpoints.iter().all(|ep| parse_host_port(ep).is_ok()),
+                    "Allowed pattern is: `<host1>:<port1>[,<host2>:<port2>]*`",
+                )
+                .create_with_default_string("<localhost>:8097")
+        });
 
-    pub static WORKER_INTERNAL_PORT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_INTERNAL_PORT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.internal.port")
             .categories(["worker"])
             .version("0.5.0")
@@ -1332,8 +1346,8 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static SERIALIZER_DESERIALIZATION_FILTER_ENABLED: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static SERIALIZER_DESERIALIZATION_FILTER_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.serializer.deserialization.filter.enabled")
                 .categories(["security"])
                 .version("0.7.0")
@@ -1342,8 +1356,8 @@ pub mod entries {
                 .create_with_default(true)
         });
 
-    pub static SERIALIZER_DESERIALIZATION_FILTER_ALLOWED_PACKAGES: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static SERIALIZER_DESERIALIZATION_FILTER_ALLOWED_PACKAGES: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.serializer.deserialization.filter.allowedPackages")
                 .categories(["security"])
                 .version("0.7.0")
@@ -1354,8 +1368,8 @@ pub mod entries {
                 )
         });
 
-    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_DEPTH: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_DEPTH: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.serializer.deserialization.filter.maxDepth")
                 .categories(["security"])
                 .version("0.7.0")
@@ -1365,8 +1379,8 @@ pub mod entries {
                 .create_with_default(100)
         });
 
-    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_ARRAY_LENGTH: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_ARRAY_LENGTH: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.serializer.deserialization.filter.maxArrayLength")
                 .categories(["security"])
                 .version("0.7.0")
@@ -1376,8 +1390,8 @@ pub mod entries {
                 .create_with_default(10000)
         });
 
-    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_REFERENCES: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_REFERENCES: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.serializer.deserialization.filter.maxReferences")
                 .categories(["security"])
                 .version("0.7.0")
@@ -1387,8 +1401,8 @@ pub mod entries {
                 .create_with_default(100000)
         });
 
-    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_STREAM_BYTES: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static SERIALIZER_DESERIALIZATION_FILTER_MAX_STREAM_BYTES: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.serializer.deserialization.filter.maxStreamBytes")
                 .categories(["security"])
                 .version("0.7.0")
@@ -1400,7 +1414,7 @@ pub mod entries {
 
     // ---- Master Endpoints & Cluster ----
 
-    pub static CLUSTER_NAME: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static CLUSTER_NAME: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.cluster.name")
             .categories(["master", "worker"])
             .version("0.5.0")
@@ -1409,7 +1423,7 @@ pub mod entries {
             .create_with_default_string("default")
     });
 
-    pub static MASTER_ENDPOINTS_RESOLVER: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static MASTER_ENDPOINTS_RESOLVER: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.master.endpoints.resolver")
             .categories(["client", "worker"])
             .version("0.5.2")
@@ -1420,7 +1434,7 @@ pub mod entries {
             )
     });
 
-    pub static MASTER_HOST: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static MASTER_HOST: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.master.host")
             .categories(["master"])
             .version("0.2.0")
@@ -1429,7 +1443,7 @@ pub mod entries {
             .create_with_default("<localhost>".to_string())
     });
 
-    pub static MASTER_ENDPOINTS: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(|| {
+    pub static MASTER_ENDPOINTS: LazyLock<ConfigEntry<Vec<String>>> = LazyLock::new(|| {
         build_conf("celeborn.master.endpoints")
             .categories(["client", "worker"])
             .version("0.2.0")
@@ -1439,7 +1453,7 @@ pub mod entries {
             .create_with_default_string("<localhost>:9097")
     });
 
-    pub static MASTER_CLIENT_RPC_ASK_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static MASTER_CLIENT_RPC_ASK_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.masterClient.rpc.askTimeout")
             .with_alternative("celeborn.rpc.haClient.askTimeout")
             .internal()
@@ -1449,7 +1463,7 @@ pub mod entries {
             .fallback_conf(Arc::clone(&RPC_ASK_TIMEOUT))
     });
 
-    pub static MASTER_CLIENT_MAX_RETRIES: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static MASTER_CLIENT_MAX_RETRIES: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.masterClient.maxRetries")
             .with_alternative("celeborn.client.maxRetries")
             .internal()
@@ -1460,7 +1474,7 @@ pub mod entries {
             .create_with_default(15)
     });
 
-    pub static HA_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static HA_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.master.ha.enabled")
             .with_alternative("celeborn.ha.enabled")
             .categories(["ha"])
@@ -1470,7 +1484,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_HEARTBEAT_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_HEARTBEAT_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.master.heartbeat.worker.timeout")
             .with_alternative("celeborn.worker.heartbeat.timeout")
             .categories(["master"])
@@ -1480,7 +1494,7 @@ pub mod entries {
             .create_with_default_string("120s")
     });
 
-    pub static APPLICATION_HEARTBEAT_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static APPLICATION_HEARTBEAT_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.master.heartbeat.application.timeout")
             .with_alternative("celeborn.application.heartbeat.timeout")
             .categories(["master"])
@@ -1490,7 +1504,7 @@ pub mod entries {
             .create_with_default_string("300s")
     });
 
-    pub static DFS_EXPIRE_DIRS_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static DFS_EXPIRE_DIRS_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.master.dfs.expireDirs.timeout")
             .categories(["master"])
             .version("0.6.0")
@@ -1499,27 +1513,29 @@ pub mod entries {
             .create_with_default_string("1h")
     });
 
-    pub static WORKER_UNAVAILABLE_INFO_EXPIRE_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.master.workerUnavailableInfo.expireTimeout")
-            .categories(["master"])
-            .version("0.3.1")
-            .doc("Worker unavailable info retention period (-1 disables expiration).")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("1800s")
-    });
+    pub static WORKER_UNAVAILABLE_INFO_EXPIRE_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.master.workerUnavailableInfo.expireTimeout")
+                .categories(["master"])
+                .version("0.3.1")
+                .doc("Worker unavailable info retention period (-1 disables expiration).")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("1800s")
+        });
 
-    pub static ESTIMATED_PARTITION_SIZE_INITIAL_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.master.estimatedPartitionSize.initialSize")
-            .with_alternative("celeborn.shuffle.initialEstimatedPartitionSize")
-            .categories(["master"])
-            .version("0.3.0")
-            .doc("Initial partition size for estimation.")
-            .bytes_conf(ByteUnit::Byte)
-            .create_with_default_string("64mb")
-    });
+    pub static ESTIMATED_PARTITION_SIZE_INITIAL_SIZE: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.master.estimatedPartitionSize.initialSize")
+                .with_alternative("celeborn.shuffle.initialEstimatedPartitionSize")
+                .categories(["master"])
+                .version("0.3.0")
+                .doc("Initial partition size for estimation.")
+                .bytes_conf(ByteUnit::Byte)
+                .create_with_default_string("64mb")
+        });
 
-    pub static ESTIMATED_PARTITION_SIZE_MAX_SIZE: Lazy<OptionalConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static ESTIMATED_PARTITION_SIZE_MAX_SIZE: LazyLock<OptionalConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.master.estimatedPartitionSize.maxSize")
                 .categories(["master"])
                 .version("0.4.1")
@@ -1528,17 +1544,18 @@ pub mod entries {
                 .create_optional()
         });
 
-    pub static ESTIMATED_PARTITION_SIZE_MIN_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.master.estimatedPartitionSize.minSize")
-            .with_alternative("celeborn.shuffle.minPartitionSizeToEstimate")
-            .categories(["master", "worker"])
-            .version("0.3.0")
-            .doc("Ignore partition size smaller than this configuration for estimation.")
-            .bytes_conf(ByteUnit::Byte)
-            .create_with_default_string("8mb")
-    });
+    pub static ESTIMATED_PARTITION_SIZE_MIN_SIZE: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.master.estimatedPartitionSize.minSize")
+                .with_alternative("celeborn.shuffle.minPartitionSizeToEstimate")
+                .categories(["master", "worker"])
+                .version("0.3.0")
+                .doc("Ignore partition size smaller than this configuration for estimation.")
+                .bytes_conf(ByteUnit::Byte)
+                .create_with_default_string("8mb")
+        });
 
-    pub static RACKRESOLVER_REFRESH_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static RACKRESOLVER_REFRESH_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.master.rackResolver.refresh.interval")
             .categories(["master"])
             .version("0.5.0")
@@ -1549,16 +1566,17 @@ pub mod entries {
 
     // ---- Dynamic Config ----
 
-    pub static DYNAMIC_CONFIG_STORE_BACKEND: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.dynamicConfig.store.backend")
-            .categories(["master", "worker"])
-            .version("0.4.0")
-            .doc("Store backend for dynamic config service (FS, DB, or class name).")
-            .string_conf()
-            .create_optional()
-    });
+    pub static DYNAMIC_CONFIG_STORE_BACKEND: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.dynamicConfig.store.backend")
+                .categories(["master", "worker"])
+                .version("0.4.0")
+                .doc("Store backend for dynamic config service (FS, DB, or class name).")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static DYNAMIC_CONFIG_REFRESH_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_REFRESH_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.dynamicConfig.refresh.interval")
             .categories(["master", "worker"])
             .version("0.4.0")
@@ -1567,26 +1585,28 @@ pub mod entries {
             .create_with_default_string("120s")
     });
 
-    pub static DYNAMIC_CONFIG_STORE_FS_PATH: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.dynamicConfig.store.fs.path")
-            .categories(["master", "worker"])
-            .version("0.5.0")
-            .doc("Path of dynamic config YAML file for FS store backend.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static DYNAMIC_CONFIG_STORE_FS_PATH: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.dynamicConfig.store.fs.path")
+                .categories(["master", "worker"])
+                .version("0.5.0")
+                .doc("Path of dynamic config YAML file for FS store backend.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_FETCH_PAGE_SIZE: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.dynamicConfig.store.db.fetch.pageSize")
-            .categories(["master", "worker"])
-            .version("0.5.0")
-            .doc("Page size for DB store to query configurations.")
-            .int_conf()
-            .create_with_default_string("1000")
-    });
+    pub static DYNAMIC_CONFIG_STORE_DB_FETCH_PAGE_SIZE: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.dynamicConfig.store.db.fetch.pageSize")
+                .categories(["master", "worker"])
+                .version("0.5.0")
+                .doc("Page size for DB store to query configurations.")
+                .int_conf()
+                .create_with_default_string("1000")
+        });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_DRIVER_CLASS_NAME: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_DRIVER_CLASS_NAME: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.driverClassName")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1595,8 +1615,8 @@ pub mod entries {
                 .create_with_default_string("")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_JDBC_URL: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_JDBC_URL: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.jdbcUrl")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1605,8 +1625,8 @@ pub mod entries {
                 .create_with_default_string("")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_USERNAME: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_USERNAME: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.username")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1615,8 +1635,8 @@ pub mod entries {
                 .create_with_default_string("")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_PASSWORD: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_PASSWORD: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.password")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1625,8 +1645,8 @@ pub mod entries {
                 .create_with_default_string("")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_CONNECTION_TIMEOUT: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_CONNECTION_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.connectionTimeout")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1635,8 +1655,8 @@ pub mod entries {
                 .create_with_default_string("30s")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_IDLE_TIMEOUT: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_IDLE_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.idleTimeout")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1645,8 +1665,8 @@ pub mod entries {
                 .create_with_default_string("600s")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_MAX_LIFETIME: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_MAX_LIFETIME: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.maxLifetime")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1655,8 +1675,8 @@ pub mod entries {
                 .create_with_default_string("1800s")
         });
 
-    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_MAXIMUM_POOL_SIZE: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static DYNAMIC_CONFIG_STORE_DB_HIKARI_MAXIMUM_POOL_SIZE: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.dynamicConfig.store.db.hikari.maximumPoolSize")
                 .categories(["master", "worker"])
                 .version("0.5.0")
@@ -1667,7 +1687,7 @@ pub mod entries {
 
     // ---- Storage & Working Dirs & Remote Tiers ----
 
-    pub static ACTIVE_STORAGE_TYPES: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static ACTIVE_STORAGE_TYPES: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.availableTypes")
             .with_alternative("celeborn.storage.activeTypes")
             .categories(["master", "worker", "client"])
@@ -1685,7 +1705,7 @@ pub mod entries {
             .create_with_default("HDD".to_string())
     });
 
-    pub static SHUFFLE_CHUNK_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static SHUFFLE_CHUNK_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.shuffle.chunk.size")
             .categories(["worker"])
             .version("0.2.0")
@@ -1698,7 +1718,7 @@ pub mod entries {
             .create_with_default_string("8m")
     });
 
-    pub static WORKER_PARTITION_SPLIT_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_PARTITION_SPLIT_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.shuffle.partitionSplit.enabled")
             .with_alternative("celeborn.worker.partition.split.enabled")
             .categories(["worker"])
@@ -1708,7 +1728,7 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static WORKER_PARTITION_SPLIT_MIN_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_PARTITION_SPLIT_MIN_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.shuffle.partitionSplit.min")
             .with_alternative("celeborn.shuffle.partitionSplit.min")
             .categories(["worker"])
@@ -1718,7 +1738,7 @@ pub mod entries {
             .create_with_default_string("1m")
     });
 
-    pub static WORKER_PARTITION_SPLIT_MAX_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_PARTITION_SPLIT_MAX_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.shuffle.partitionSplit.max")
             .categories(["worker"])
             .version("0.3.0")
@@ -1727,8 +1747,9 @@ pub mod entries {
             .create_with_default_string("2g")
     });
 
-    pub static WORKER_STORAGE_DIRS: Lazy<OptionalConfigEntry<Vec<String>>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.dirs")
+    pub static WORKER_STORAGE_DIRS: LazyLock<OptionalConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.dirs")
             .categories(["worker"])
             .version("0.2.0")
             .doc(
@@ -1737,9 +1758,9 @@ pub mod entries {
             .string_conf()
             .into_sequence()
             .create_optional()
-    });
+        });
 
-    pub static WORKER_WORKING_DIR: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static WORKER_WORKING_DIR: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.worker.storage.workingDir")
             .with_alternative("celeborn.worker.workingDir")
             .categories(["worker"])
@@ -1749,17 +1770,18 @@ pub mod entries {
             .create_with_default("celeborn-worker/shuffle_data".to_string())
     });
 
-    pub static WORKER_STORAGE_BASE_DIR_PREFIX: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.baseDir.prefix")
-            .internal()
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Base directory prefix when celeborn.worker.storage.dirs is not set.")
-            .string_conf()
-            .create_with_default("/mnt/disk".to_string())
-    });
+    pub static WORKER_STORAGE_BASE_DIR_PREFIX: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.baseDir.prefix")
+                .internal()
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Base directory prefix when celeborn.worker.storage.dirs is not set.")
+                .string_conf()
+                .create_with_default("/mnt/disk".to_string())
+        });
 
-    pub static WORKER_STORAGE_BASE_DIR_COUNT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_STORAGE_BASE_DIR_COUNT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.storage.baseDir.number")
             .internal()
             .categories(["worker"])
@@ -1769,31 +1791,33 @@ pub mod entries {
             .create_with_default(16)
     });
 
-    pub static WORKER_STORAGE_BASE_DIR_DISK_TYPE: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.baseDir.diskType")
-            .internal()
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Disk type of base directories when celeborn.worker.storage.dirs is not set.")
-            .string_conf()
-            .transform(|s| s.to_ascii_uppercase())
-            .check_values([
-                StorageType::Hdd.name().to_string(),
-                StorageType::Ssd.name().to_string(),
-            ])
-            .create_with_default(StorageType::Hdd.name().to_string())
-    });
+    pub static WORKER_STORAGE_BASE_DIR_DISK_TYPE: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.baseDir.diskType")
+                .internal()
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Disk type of base directories when celeborn.worker.storage.dirs is not set.")
+                .string_conf()
+                .transform(|s| s.to_ascii_uppercase())
+                .check_values([
+                    StorageType::Hdd.name().to_string(),
+                    StorageType::Ssd.name().to_string(),
+                ])
+                .create_with_default(StorageType::Hdd.name().to_string())
+        });
 
-    pub static WORKER_STORAGE_EXPIRE_DIR_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.expireDirs.timeout")
-            .categories(["worker"])
-            .version("0.3.2")
-            .doc("Timeout for expired dirs to be deleted on disk.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("1h")
-    });
+    pub static WORKER_STORAGE_EXPIRE_DIR_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.expireDirs.timeout")
+                .categories(["worker"])
+                .version("0.3.2")
+                .doc("Timeout for expired dirs to be deleted on disk.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("1h")
+        });
 
-    pub static HDFS_DIR: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static HDFS_DIR: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.hdfs.dir")
             .categories(["worker", "master", "client"])
             .version("0.2.0")
@@ -1802,8 +1826,8 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static HDFS_STORAGE_KERBEROS_PRINCIPAL: Lazy<OptionalConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static HDFS_STORAGE_KERBEROS_PRINCIPAL: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.storage.hdfs.kerberos.principal")
                 .categories(["master", "worker"])
                 .version("0.3.2")
@@ -1812,16 +1836,17 @@ pub mod entries {
                 .create_optional()
         });
 
-    pub static HDFS_STORAGE_KERBEROS_KEYTAB: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.storage.hdfs.kerberos.keytab")
-            .categories(["master", "worker"])
-            .version("0.3.2")
-            .doc("Kerberos keytab file path for HDFS storage connection.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static HDFS_STORAGE_KERBEROS_KEYTAB: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.storage.hdfs.kerberos.keytab")
+                .categories(["master", "worker"])
+                .version("0.3.2")
+                .doc("Kerberos keytab file path for HDFS storage connection.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static S3_DIR: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static S3_DIR: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.s3.dir")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1830,7 +1855,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static S3_ENDPOINT_REGION: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static S3_ENDPOINT_REGION: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.s3.endpoint.region")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1839,7 +1864,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static S3_MPU_MAX_RETRIES: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static S3_MPU_MAX_RETRIES: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.storage.s3.mpu.maxRetries")
             .categories(["worker"])
             .version("0.6.0")
@@ -1848,7 +1873,7 @@ pub mod entries {
             .create_with_default(5)
     });
 
-    pub static S3_MPU_BASE_DELAY: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static S3_MPU_BASE_DELAY: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.storage.s3.mpu.baseDelay")
             .categories(["worker"])
             .version("0.6.0")
@@ -1857,7 +1882,7 @@ pub mod entries {
             .create_with_default_string("100ms")
     });
 
-    pub static S3_MPU_MAX_BACKOFF: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static S3_MPU_MAX_BACKOFF: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.storage.s3.mpu.maxBackoff")
             .categories(["worker"])
             .version("0.6.0")
@@ -1866,7 +1891,7 @@ pub mod entries {
             .create_with_default_string("20s")
     });
 
-    pub static OSS_DIR: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static OSS_DIR: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.oss.dir")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1875,7 +1900,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static OSS_ENDPOINT: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static OSS_ENDPOINT: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.oss.endpoint")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1884,7 +1909,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static OSS_ACCESS_KEY: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static OSS_ACCESS_KEY: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.oss.access.key")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1893,7 +1918,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static OSS_SECRET_KEY: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static OSS_SECRET_KEY: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.storage.oss.secret.key")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1902,7 +1927,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static OSS_IGNORE_CREDENTIALS: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static OSS_IGNORE_CREDENTIALS: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.storage.oss.ignore.credentials")
             .categories(["worker", "master", "client"])
             .version("0.6.0")
@@ -1911,8 +1936,8 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static WORKER_STORAGE_CREATE_FILE_POLICY: Lazy<OptionalConfigEntry<String>> = Lazy::new(
-        || {
+    pub static WORKER_STORAGE_CREATE_FILE_POLICY: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.storage.storagePolicy.createFilePolicy")
                 .categories(["worker"])
                 .version("0.5.1")
@@ -1926,27 +1951,29 @@ pub mod entries {
                     "Will use default create file order. Default order: MEMORY,SSD,HDD,HDFS,S3,OSS",
                 )
                 .create_optional()
-        },
-    );
+        });
 
-    pub static WORKER_STORAGE_EVICT_POLICY: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.storagePolicy.evictPolicy")
-            .categories(["worker"])
-            .version("0.5.1")
-            .doc("Order for evicting files across available storages: e.g. MEMORY,SSD|SSD,HDFS.")
-            .string_conf()
-            .check_value(
-                |v| {
-                    v.replace('|', ",")
-                        .split(',')
-                        .all(|s| StorageInfo::validate(&s.trim().to_ascii_uppercase()))
-                },
-                "Will use default evict order. Default order: MEMORY,SSD,HDD,HDFS,S3,OSS",
-            )
-            .create_optional()
-    });
+    pub static WORKER_STORAGE_EVICT_POLICY: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.storagePolicy.evictPolicy")
+                .categories(["worker"])
+                .version("0.5.1")
+                .doc(
+                    "Order for evicting files across available storages: e.g. MEMORY,SSD|SSD,HDFS.",
+                )
+                .string_conf()
+                .check_value(
+                    |v| {
+                        v.replace('|', ",")
+                            .split(',')
+                            .all(|s| StorageInfo::validate(&s.trim().to_ascii_uppercase()))
+                    },
+                    "Will use default evict order. Default order: MEMORY,SSD,HDD,HDFS,S3,OSS",
+                )
+                .create_optional()
+        });
 
-    pub static WORKER_DISK_RESERVE_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_DISK_RESERVE_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.storage.disk.reserve.size")
             .with_alternative("celeborn.worker.disk.reserve.size")
             .categories(["worker"])
@@ -1956,17 +1983,18 @@ pub mod entries {
             .create_with_default_string("5G")
     });
 
-    pub static WORKER_DISK_RESERVE_RATIO: Lazy<OptionalConfigEntry<f64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.disk.reserve.ratio")
-            .categories(["worker"])
-            .version("0.3.2")
-            .doc("Celeborn worker reserved ratio for each disk.")
-            .double_conf()
-            .check_value(|&v| v > 0.0 && v < 1.0, "Should be in (0.0, 1.0).")
-            .create_optional()
-    });
+    pub static WORKER_DISK_RESERVE_RATIO: LazyLock<OptionalConfigEntry<f64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.disk.reserve.ratio")
+                .categories(["worker"])
+                .version("0.3.2")
+                .doc("Celeborn worker reserved ratio for each disk.")
+                .double_conf()
+                .check_value(|&v| v > 0.0 && v < 1.0, "Should be in (0.0, 1.0).")
+                .create_optional()
+        });
 
-    pub static WORKER_DISK_CLEAN_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_DISK_CLEAN_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.disk.clean.threads")
             .categories(["worker"])
             .version("0.3.2")
@@ -1975,17 +2003,18 @@ pub mod entries {
             .create_with_default(4)
     });
 
-    pub static WORKER_CHECK_FILE_CLEAN_MAX_RETRIES: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.storage.checkDirsEmpty.maxRetries")
-            .with_alternative("celeborn.worker.disk.checkFileClean.maxRetries")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Retries for checking if working directory is cleaned up before registering.")
-            .int_conf()
-            .create_with_default(3)
-    });
+    pub static WORKER_CHECK_FILE_CLEAN_MAX_RETRIES: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.storage.checkDirsEmpty.maxRetries")
+                .with_alternative("celeborn.worker.disk.checkFileClean.maxRetries")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Retries for checking if working directory is cleaned up before registering.")
+                .int_conf()
+                .create_with_default(3)
+        });
 
-    pub static WORKER_CHECK_FILE_CLEAN_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_CHECK_FILE_CLEAN_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.storage.checkDirsEmpty.timeout")
             .with_alternative("celeborn.worker.disk.checkFileClean.timeout")
             .categories(["worker"])
@@ -1997,7 +2026,7 @@ pub mod entries {
 
     // ---- Worker HTTP Server, Auth, & SSL ----
 
-    pub static WORKER_HTTP_HOST: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static WORKER_HTTP_HOST: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.worker.http.host")
             .with_alternative("celeborn.metrics.worker.prometheus.host")
             .with_alternative("celeborn.worker.metrics.prometheus.host")
@@ -2008,7 +2037,7 @@ pub mod entries {
             .create_with_default("<localhost>".to_string())
     });
 
-    pub static WORKER_HTTP_PORT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_HTTP_PORT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.http.port")
             .with_alternative("celeborn.metrics.worker.prometheus.port")
             .with_alternative("celeborn.worker.metrics.prometheus.port")
@@ -2020,7 +2049,7 @@ pub mod entries {
             .create_with_default(9096)
     });
 
-    pub static WORKER_HTTP_MAX_WORKER_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_HTTP_MAX_WORKER_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.http.maxWorkerThreads")
             .categories(["worker"])
             .version("0.5.0")
@@ -2030,7 +2059,7 @@ pub mod entries {
             .create_with_default(200)
     });
 
-    pub static WORKER_HTTP_STOP_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_HTTP_STOP_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.http.stopTimeout")
             .categories(["worker"])
             .version("0.5.0")
@@ -2039,7 +2068,7 @@ pub mod entries {
             .create_with_default_string("5s")
     });
 
-    pub static WORKER_HTTP_IDLE_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_HTTP_IDLE_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.http.idleTimeout")
             .categories(["worker"])
             .version("0.5.0")
@@ -2048,8 +2077,8 @@ pub mod entries {
             .create_with_default_string("30s")
     });
 
-    pub static WORKER_HTTP_AUTH_SUPPORTED_SCHEMES: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(
-        || {
+    pub static WORKER_HTTP_AUTH_SUPPORTED_SCHEMES: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.http.auth.supportedSchemes")
                 .categories(["worker"])
                 .version("0.6.0")
@@ -2057,81 +2086,87 @@ pub mod entries {
                 .string_conf()
                 .into_sequence()
                 .create_with_default(Vec::new())
-        },
-    );
+        });
 
-    pub static WORKER_HTTP_SPNEGO_KEYTAB: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.spnego.keytab")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Keytab file for SPNego authentication.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static WORKER_HTTP_SPNEGO_KEYTAB: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.spnego.keytab")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Keytab file for SPNego authentication.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_HTTP_SPNEGO_PRINCIPAL: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.spnego.principal")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("SPNego service principal.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static WORKER_HTTP_SPNEGO_PRINCIPAL: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.spnego.principal")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("SPNego service principal.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_HTTP_PROXY_CLIENT_IP_HEADER: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.proxy.client.ip.header")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("HTTP header recording the real client IP address behind a proxy.")
-            .string_conf()
-            .create_with_default("X-Real-IP".to_string())
-    });
+    pub static WORKER_HTTP_PROXY_CLIENT_IP_HEADER: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.proxy.client.ip.header")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("HTTP header recording the real client IP address behind a proxy.")
+                .string_conf()
+                .create_with_default("X-Real-IP".to_string())
+        });
 
-    pub static WORKER_HTTP_AUTH_BASIC_PROVIDER: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.auth.basic.provider")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Password authentication provider implementation class name.")
-            .string_conf()
-            .create_with_default(
-                "org.apache.celeborn.common.authentication.AnonymousAuthenticationProviderImpl"
-                    .to_string(),
-            )
-    });
+    pub static WORKER_HTTP_AUTH_BASIC_PROVIDER: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.auth.basic.provider")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Password authentication provider implementation class name.")
+                .string_conf()
+                .create_with_default(
+                    "org.apache.celeborn.common.authentication.AnonymousAuthenticationProviderImpl"
+                        .to_string(),
+                )
+        });
 
-    pub static WORKER_HTTP_AUTH_BEARER_PROVIDER: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.auth.bearer.provider")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Bearer token authentication provider implementation class name.")
-            .string_conf()
-            .create_with_default(
-                "org.apache.celeborn.common.authentication.AnonymousAuthenticationProviderImpl"
-                    .to_string(),
-            )
-    });
+    pub static WORKER_HTTP_AUTH_BEARER_PROVIDER: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.auth.bearer.provider")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Bearer token authentication provider implementation class name.")
+                .string_conf()
+                .create_with_default(
+                    "org.apache.celeborn.common.authentication.AnonymousAuthenticationProviderImpl"
+                        .to_string(),
+                )
+        });
 
-    pub static WORKER_HTTP_AUTH_ADMINISTERS: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.auth.administers")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Comma-separated list of users with admin privileges.")
-            .string_conf()
-            .into_sequence()
-            .create_with_default(Vec::new())
-    });
+    pub static WORKER_HTTP_AUTH_ADMINISTERS: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.auth.administers")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Comma-separated list of users with admin privileges.")
+                .string_conf()
+                .into_sequence()
+                .create_with_default(Vec::new())
+        });
 
-    pub static HTTP_AUTH_BYPASS_API_PATHS: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(|| {
-        build_conf("celeborn.http.auth.bypass.api.paths")
-            .categories(["master", "worker"])
-            .version("0.7.0")
-            .doc("Comma-separated list of exact API paths that bypass authentication.")
-            .string_conf()
-            .into_sequence()
-            .create_with_default(Vec::new())
-    });
+    pub static HTTP_AUTH_BYPASS_API_PATHS: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.http.auth.bypass.api.paths")
+                .categories(["master", "worker"])
+                .version("0.7.0")
+                .doc("Comma-separated list of exact API paths that bypass authentication.")
+                .string_conf()
+                .into_sequence()
+                .create_with_default(Vec::new())
+        });
 
-    pub static WORKER_HTTP_SSL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_HTTP_SSL_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.http.ssl.enabled")
             .categories(["worker"])
             .version("0.6.0")
@@ -2140,17 +2175,18 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_HTTP_SSL_KEYSTORE_PATH: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.ssl.keystore.path")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("SSL certificate keystore location for worker HTTP server.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static WORKER_HTTP_SSL_KEYSTORE_PATH: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.ssl.keystore.path")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("SSL certificate keystore location for worker HTTP server.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_HTTP_SSL_KEYSTORE_PASSWORD: Lazy<OptionalConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static WORKER_HTTP_SSL_KEYSTORE_PASSWORD: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.http.ssl.keystore.password")
                 .categories(["worker"])
                 .version("0.6.0")
@@ -2159,17 +2195,18 @@ pub mod entries {
                 .create_optional()
         });
 
-    pub static WORKER_HTTP_SSL_KEYSTORE_TYPE: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.http.ssl.keystore.type")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("SSL certificate keystore type for worker HTTP server.")
-            .string_conf()
-            .create_optional()
-    });
+    pub static WORKER_HTTP_SSL_KEYSTORE_TYPE: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.http.ssl.keystore.type")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("SSL certificate keystore type for worker HTTP server.")
+                .string_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_HTTP_SSL_KEYSTORE_ALGORITHM: Lazy<OptionalConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static WORKER_HTTP_SSL_KEYSTORE_ALGORITHM: LazyLock<OptionalConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.http.ssl.keystore.algorithm")
                 .categories(["worker"])
                 .version("0.6.0")
@@ -2178,8 +2215,8 @@ pub mod entries {
                 .create_optional()
         });
 
-    pub static WORKER_HTTP_SSL_DISALLOWED_PROTOCOLS: Lazy<ConfigEntry<Vec<String>>> =
-        Lazy::new(|| {
+    pub static WORKER_HTTP_SSL_DISALLOWED_PROTOCOLS: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.http.ssl.disallowed.protocols")
                 .categories(["worker"])
                 .version("0.6.0")
@@ -2189,8 +2226,8 @@ pub mod entries {
                 .create_with_default(vec!["SSLv2".to_string(), "SSLv3".to_string()])
         });
 
-    pub static WORKER_HTTP_SSL_INCLUDE_CIPHER_SUITES: Lazy<ConfigEntry<Vec<String>>> =
-        Lazy::new(|| {
+    pub static WORKER_HTTP_SSL_INCLUDE_CIPHER_SUITES: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.http.ssl.include.ciphersuites")
                 .categories(["worker"])
                 .version("0.6.0")
@@ -2202,7 +2239,7 @@ pub mod entries {
 
     // ---- Worker Ports, IO, Replication, Commit, Clean, Sorter ----
 
-    pub static WORKER_RPC_PORT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_RPC_PORT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.rpc.port")
             .categories(["worker"])
             .version("0.2.0")
@@ -2211,7 +2248,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static WORKER_PUSH_PORT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_PUSH_PORT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.push.port")
             .categories(["worker"])
             .version("0.2.0")
@@ -2220,7 +2257,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static WORKER_FETCH_PORT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FETCH_PORT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.fetch.port")
             .categories(["worker"])
             .version("0.2.0")
@@ -2229,7 +2266,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static WORKER_REPLICATE_PORT: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_REPLICATE_PORT: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.replicate.port")
             .categories(["worker"])
             .version("0.2.0")
@@ -2238,7 +2275,7 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static WORKER_PUSH_IO_THREADS: Lazy<OptionalConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_PUSH_IO_THREADS: LazyLock<OptionalConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.push.io.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2247,7 +2284,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static WORKER_FETCH_IO_THREADS: Lazy<OptionalConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FETCH_IO_THREADS: LazyLock<OptionalConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.fetch.io.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2256,16 +2293,17 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static WORKER_REPLICATE_IO_THREADS: Lazy<OptionalConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.replicate.io.threads")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("IO thread number of worker to replicate shuffle data.")
-            .int_conf()
-            .create_optional()
-    });
+    pub static WORKER_REPLICATE_IO_THREADS: LazyLock<OptionalConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.replicate.io.threads")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("IO thread number of worker to replicate shuffle data.")
+                .int_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_REGISTER_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_REGISTER_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.register.timeout")
             .categories(["worker"])
             .version("0.2.0")
@@ -2274,7 +2312,7 @@ pub mod entries {
             .create_with_default_string("180s")
     });
 
-    pub static WORKER_CLOSE_IDLE_CONNECTIONS: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_CLOSE_IDLE_CONNECTIONS: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.closeIdleConnections")
             .categories(["worker"])
             .version("0.2.0")
@@ -2283,17 +2321,18 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_REPLICATE_FAST_FAIL_DURATION: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.replicate.fastFail.duration")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Duration before an unacknowledged replicate request fails fast.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("60s")
-    });
+    pub static WORKER_REPLICATE_FAST_FAIL_DURATION: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.replicate.fastFail.duration")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Duration before an unacknowledged replicate request fails fast.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("60s")
+        });
 
-    pub static WORKER_REPLICATE_RANDOM_CONNECTION_ENABLED: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static WORKER_REPLICATE_RANDOM_CONNECTION_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.replicate.randomConnection.enabled")
                 .categories(["worker"])
                 .version("0.2.1")
@@ -2302,7 +2341,7 @@ pub mod entries {
                 .create_with_default(true)
         });
 
-    pub static WORKER_REPLICATE_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_REPLICATE_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.replicate.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2311,7 +2350,7 @@ pub mod entries {
             .create_with_default(64)
     });
 
-    pub static WORKER_COMMIT_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_COMMIT_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.commitFiles.threads")
             .with_alternative("celeborn.worker.commit.threads")
             .categories(["worker"])
@@ -2321,16 +2360,17 @@ pub mod entries {
             .create_with_default(32)
     });
 
-    pub static WORKER_COMMIT_FILES_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.commitFiles.check.interval")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Window interval to check whether commit shuffle data files finished.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("100")
-    });
+    pub static WORKER_COMMIT_FILES_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.commitFiles.check.interval")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Window interval to check whether commit shuffle data files finished.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("100")
+        });
 
-    pub static WORKER_COMMIT_FILES_FSYNC: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_COMMIT_FILES_FSYNC: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.commitFiles.fsync")
             .categories(["worker"])
             .version("0.7.0")
@@ -2339,7 +2379,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_CLEAN_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_CLEAN_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.clean.threads")
             .categories(["worker"])
             .version("0.3.2")
@@ -2348,7 +2388,7 @@ pub mod entries {
             .create_with_default(64)
     });
 
-    pub static WORKER_SHUFFLE_COMMIT_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_SHUFFLE_COMMIT_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.commitFiles.timeout")
             .with_alternative("celeborn.worker.shuffle.commit.timeout")
             .categories(["worker"])
@@ -2358,25 +2398,27 @@ pub mod entries {
             .create_with_default_string("120s")
     });
 
-    pub static WORKER_REUSE_HDFS_OUTPUT_STREAM_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.reuse.hdfs.outputStream.enabled")
-            .categories(["worker"])
-            .version("0.7.0")
-            .doc("Whether to enable reusing output stream on HDFS.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static WORKER_REUSE_HDFS_OUTPUT_STREAM_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.reuse.hdfs.outputStream.enabled")
+                .categories(["worker"])
+                .version("0.7.0")
+                .doc("Whether to enable reusing output stream on HDFS.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static WORKER_FLUSH_REUSE_COPY_BUFFER_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("worker.flush.reuseCopyBuffer.enabled")
-            .categories(["worker"])
-            .version("0.6.1")
-            .doc("Whether to reuse copy buffer for flush.")
-            .boolean_conf()
-            .create_with_default_string("true")
-    });
+    pub static WORKER_FLUSH_REUSE_COPY_BUFFER_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("worker.flush.reuseCopyBuffer.enabled")
+                .categories(["worker"])
+                .version("0.6.1")
+                .doc("Whether to reuse copy buffer for flush.")
+                .boolean_conf()
+                .create_with_default_string("true")
+        });
 
-    pub static WORKER_DFS_REPLICATION_FACTOR: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_DFS_REPLICATION_FACTOR: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.hdfs.replication.factor")
             .categories(["worker"])
             .version("0.7.0")
@@ -2387,8 +2429,8 @@ pub mod entries {
 
     // ---- Partition Sorter ----
 
-    pub static WORKER_PARTITION_SORTER_SORT_TIMEOUT: Lazy<Arc<ConfigEntry<i64>>> =
-        Lazy::new(|| {
+    pub static WORKER_PARTITION_SORTER_SORT_TIMEOUT: LazyLock<Arc<ConfigEntry<i64>>> =
+        LazyLock::new(|| {
             Arc::new(
                 build_conf("celeborn.worker.sortPartition.timeout")
                     .with_alternative("celeborn.worker.partitionSorter.sort.timeout")
@@ -2400,28 +2442,28 @@ pub mod entries {
             )
         });
 
-    pub static WORKER_PARTITION_SORTER_SORT_TIME_LOG_THRESHOLD: Lazy<ConfigEntry<i64>> = Lazy::new(
-        || {
+    pub static WORKER_PARTITION_SORTER_SORT_TIME_LOG_THRESHOLD: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.sortPartition.sortTimeLogThreshold")
                 .categories(["worker"])
                 .version("0.6.2")
                 .doc("Log file id and sort duration when sort time exceeds this threshold (0 disables).")
                 .fallback_conf(Arc::clone(&WORKER_PARTITION_SORTER_SORT_TIMEOUT))
-        },
-    );
+        });
 
-    pub static WORKER_PARTITION_SORTER_THREADS: Lazy<OptionalConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.sortPartition.threads")
-            .with_alternative("celeborn.worker.partitionSorter.threads")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("PartitionSorter thread count.")
-            .int_conf()
-            .create_optional()
-    });
+    pub static WORKER_PARTITION_SORTER_THREADS: LazyLock<OptionalConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.sortPartition.threads")
+                .with_alternative("celeborn.worker.partitionSorter.threads")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("PartitionSorter thread count.")
+                .int_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_PARTITION_SORTER_INDEX_CACHE_MAX_WEIGHT: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_PARTITION_SORTER_INDEX_CACHE_MAX_WEIGHT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.sortPartition.indexCache.maxWeight")
                 .categories(["worker"])
                 .version("0.4.0")
@@ -2430,8 +2472,8 @@ pub mod entries {
                 .create_with_default(100000)
         });
 
-    pub static WORKER_PARTITION_SORTER_INDEX_CACHE_EXPIRE: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_PARTITION_SORTER_INDEX_CACHE_EXPIRE: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.sortPartition.indexCache.expire")
                 .categories(["worker"])
                 .version("0.4.0")
@@ -2440,8 +2482,8 @@ pub mod entries {
                 .create_with_default_string("180s")
         });
 
-    pub static WORKER_PARTITION_SORTER_RESERVED_MEMORY_PER_PARTITION: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_PARTITION_SORTER_RESERVED_MEMORY_PER_PARTITION: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.sortPartition.reservedMemoryPerPartition")
                 .with_alternative("celeborn.worker.partitionSorter.reservedMemoryPerPartition")
                 .categories(["worker"])
@@ -2455,8 +2497,8 @@ pub mod entries {
                 .create_with_default_string("1mb")
         });
 
-    pub static WORKER_PARTITION_SORTER_PREFETCH_ENABLED: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static WORKER_PARTITION_SORTER_PREFETCH_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.sortPartition.prefetch.enabled")
                 .categories(["worker"])
                 .version("0.5.0")
@@ -2465,18 +2507,19 @@ pub mod entries {
                 .create_with_default(true)
         });
 
-    pub static WORKER_SHUFFLE_BLOCK_COMPACTION_FACTOR: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
-        build_conf("celeborn.shuffle.sortPartition.block.compactionFactor")
-            .categories(["worker"])
-            .version("0.4.2")
-            .doc("Compaction factor for combining sorted shuffle blocks.")
-            .double_conf()
-            .check_value(|&v| (0.0..=1.0).contains(&v), "Should be in [0.0, 1.0].")
-            .create_with_default(0.25)
-    });
+    pub static WORKER_SHUFFLE_BLOCK_COMPACTION_FACTOR: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.shuffle.sortPartition.block.compactionFactor")
+                .categories(["worker"])
+                .version("0.4.2")
+                .doc("Compaction factor for combining sorted shuffle blocks.")
+                .double_conf()
+                .check_value(|&v| (0.0..=1.0).contains(&v), "Should be in [0.0, 1.0].")
+                .create_with_default(0.25)
+        });
 
-    pub static WORKER_PARTITION_SORTER_DIRECT_MEMORY_RATIO_THRESHOLD: Lazy<ConfigEntry<f64>> =
-        Lazy::new(|| {
+    pub static WORKER_PARTITION_SORTER_DIRECT_MEMORY_RATIO_THRESHOLD: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.partitionSorter.directMemoryRatioThreshold")
                 .categories(["worker"])
                 .version("0.2.0")
@@ -2488,7 +2531,7 @@ pub mod entries {
 
     // ---- Flusher & Writer ----
 
-    pub static WORKER_FLUSHER_BUFFER_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_BUFFER_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.buffer.size")
             .categories(["worker"])
             .version("0.2.0")
@@ -2497,7 +2540,7 @@ pub mod entries {
             .create_with_default_string("256k")
     });
 
-    pub static WORKER_HDFS_FLUSHER_BUFFER_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_HDFS_FLUSHER_BUFFER_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.hdfs.buffer.size")
             .categories(["worker"])
             .version("0.3.0")
@@ -2506,7 +2549,7 @@ pub mod entries {
             .create_with_default_string("4m")
     });
 
-    pub static WORKER_S3_FLUSHER_BUFFER_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_S3_FLUSHER_BUFFER_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.s3.buffer.size")
             .categories(["worker"])
             .version("0.6.0")
@@ -2515,7 +2558,7 @@ pub mod entries {
             .create_with_default_string("6m")
     });
 
-    pub static WORKER_OSS_FLUSHER_BUFFER_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_OSS_FLUSHER_BUFFER_SIZE: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.oss.buffer.size")
             .categories(["worker"])
             .version("0.6.0")
@@ -2524,7 +2567,7 @@ pub mod entries {
             .create_with_default_string("6m")
     });
 
-    pub static WORKER_WRITER_CLOSE_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_WRITER_CLOSE_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.writer.close.timeout")
             .categories(["worker"])
             .version("0.2.0")
@@ -2533,7 +2576,7 @@ pub mod entries {
             .create_with_default_string("120s")
     });
 
-    pub static WORKER_FLUSHER_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2542,7 +2585,7 @@ pub mod entries {
             .create_with_default(16)
     });
 
-    pub static WORKER_FLUSHER_HDD_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_HDD_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.hdd.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2551,7 +2594,7 @@ pub mod entries {
             .create_with_default(1)
     });
 
-    pub static WORKER_FLUSHER_SSD_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_SSD_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.ssd.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2560,7 +2603,7 @@ pub mod entries {
             .create_with_default(16)
     });
 
-    pub static WORKER_FLUSHER_HDFS_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_HDFS_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.hdfs.threads")
             .categories(["worker"])
             .version("0.2.0")
@@ -2569,7 +2612,7 @@ pub mod entries {
             .create_with_default(8)
     });
 
-    pub static WORKER_FLUSHER_S3_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_S3_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.s3.threads")
             .categories(["worker"])
             .version("0.6.0")
@@ -2578,7 +2621,7 @@ pub mod entries {
             .create_with_default(8)
     });
 
-    pub static WORKER_FLUSHER_OSS_THREADS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_OSS_THREADS: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.oss.threads")
             .categories(["worker"])
             .version("0.6.0")
@@ -2587,7 +2630,7 @@ pub mod entries {
             .create_with_default(8)
     });
 
-    pub static WORKER_FLUSHER_SHUTDOWN_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_FLUSHER_SHUTDOWN_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.flusher.shutdownTimeout")
             .categories(["worker"])
             .version("0.2.0")
@@ -2596,36 +2639,39 @@ pub mod entries {
             .create_with_default_string("3s")
     });
 
-    pub static WORKER_FLUSHER_LOCAL_GATHER_API_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.flusher.local.gatherAPI.enabled")
-            .internal()
-            .categories(["worker"])
-            .version("0.5.5")
-            .doc("Worker uses vectored gather write API when true.")
-            .boolean_conf()
-            .create_with_default(true)
-    });
+    pub static WORKER_FLUSHER_LOCAL_GATHER_API_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.flusher.local.gatherAPI.enabled")
+                .internal()
+                .categories(["worker"])
+                .version("0.5.5")
+                .doc("Worker uses vectored gather write API when true.")
+                .boolean_conf()
+                .create_with_default(true)
+        });
 
-    pub static WORKER_WRITER_CREATE_MAX_ATTEMPTS: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.writer.create.maxAttempts")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Retry count for a file writer to create on failure.")
-            .int_conf()
-            .create_with_default(3)
-    });
+    pub static WORKER_WRITER_CREATE_MAX_ATTEMPTS: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.writer.create.maxAttempts")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Retry count for a file writer to create on failure.")
+                .int_conf()
+                .create_with_default(3)
+        });
 
-    pub static WORKER_WRITER_CREATE_PARALLEL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.writer.create.parallel.enabled")
-            .categories(["worker"])
-            .version("0.6.3")
-            .doc("Whether to parallelize file writer creation.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static WORKER_WRITER_CREATE_PARALLEL_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.writer.create.parallel.enabled")
+                .categories(["worker"])
+                .version("0.6.3")
+                .doc("Whether to parallelize file writer creation.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static WORKER_WRITER_CREATE_PARALLEL_THREADS: Lazy<OptionalConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_WRITER_CREATE_PARALLEL_THREADS: LazyLock<OptionalConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.writer.create.parallel.threads")
                 .categories(["worker"])
                 .version("0.6.3")
@@ -2634,17 +2680,18 @@ pub mod entries {
                 .create_optional()
         });
 
-    pub static WORKER_WRITER_CREATE_PARALLEL_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.writer.create.parallel.timeout")
-            .categories(["worker"])
-            .version("0.6.3")
-            .doc("Timeout for parallel file writer creation.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("120s")
-    });
+    pub static WORKER_WRITER_CREATE_PARALLEL_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.writer.create.parallel.timeout")
+                .categories(["worker"])
+                .version("0.6.3")
+                .doc("Timeout for parallel file writer creation.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("120s")
+        });
 
-    pub static WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_MAX_RETRIES: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.writer.hdfs.createAuxiliaryFile.maxRetries")
                 .categories(["worker"])
                 .version("0.7.0")
@@ -2653,8 +2700,8 @@ pub mod entries {
                 .create_with_default(5)
         });
 
-    pub static WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_RETRY_WAIT: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_WRITER_HDFS_CREATE_AUXILIARY_FILE_RETRY_WAIT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.writer.hdfs.createAuxiliaryFile.retryWait")
                 .categories(["worker"])
                 .version("0.7.0")
@@ -2665,18 +2712,19 @@ pub mod entries {
 
     // ---- Disk Monitor ----
 
-    pub static WORKER_DISKTIME_SLIDINGWINDOW_SIZE: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.flusher.diskTime.slidingWindow.size")
-            .with_alternative("celeborn.worker.flusher.avgFlushTime.slidingWindow.size")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Sliding window size for flushed time and count statistics.")
-            .int_conf()
-            .create_with_default(20)
-    });
+    pub static WORKER_DISKTIME_SLIDINGWINDOW_SIZE: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.flusher.diskTime.slidingWindow.size")
+                .with_alternative("celeborn.worker.flusher.avgFlushTime.slidingWindow.size")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Sliding window size for flushed time and count statistics.")
+                .int_conf()
+                .create_with_default(20)
+        });
 
-    pub static WORKER_DISKTIME_SLIDINGWINDOW_MINFLUSHCOUNT: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_DISKTIME_SLIDINGWINDOW_MINFLUSHCOUNT: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.diskTime.slidingWindow.minFlushCount")
                 .with_alternative("celeborn.worker.flusher.avgFlushTime.slidingWindow.minCount")
                 .categories(["worker"])
@@ -2687,8 +2735,8 @@ pub mod entries {
                 .create_with_default(500)
         });
 
-    pub static WORKER_DISKTIME_SLIDINGWINDOW_MINFETCHCOUNT: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_DISKTIME_SLIDINGWINDOW_MINFETCHCOUNT: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.diskTime.slidingWindow.minFetchCount")
                 .categories(["worker"])
                 .version("0.2.1")
@@ -2698,7 +2746,7 @@ pub mod entries {
                 .create_with_default(100)
         });
 
-    pub static WORKER_DISK_MONITOR_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_DISK_MONITOR_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.monitor.disk.enabled")
             .categories(["worker"])
             .version("0.3.0")
@@ -2707,48 +2755,52 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static WORKER_DEVICE_STATUS_CHECK_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.disk.check.timeout")
-            .with_alternative("celeborn.worker.disk.check.timeout")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Timeout time for worker device status check.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("30s")
-    });
+    pub static WORKER_DEVICE_STATUS_CHECK_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.disk.check.timeout")
+                .with_alternative("celeborn.worker.disk.check.timeout")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Timeout time for worker device status check.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("30s")
+        });
 
-    pub static WORKER_DISK_MONITOR_CHECKLIST: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.disk.checklist")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Monitor types for disk: iohang, readwrite, diskusage.")
-            .string_conf()
-            .transform(|s| s.to_ascii_lowercase())
-            .into_sequence()
-            .create_with_default_string("readwrite,diskusage")
-    });
+    pub static WORKER_DISK_MONITOR_CHECKLIST: LazyLock<ConfigEntry<Vec<String>>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.disk.checklist")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Monitor types for disk: iohang, readwrite, diskusage.")
+                .string_conf()
+                .transform(|s| s.to_ascii_lowercase())
+                .into_sequence()
+                .create_with_default_string("readwrite,diskusage")
+        });
 
-    pub static WORKER_DISK_MONITOR_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.disk.check.interval")
-            .with_alternative("celeborn.worker.monitor.disk.checkInterval")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Interval between device monitor disk checks.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("30s")
-    });
+    pub static WORKER_DISK_MONITOR_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.disk.check.interval")
+                .with_alternative("celeborn.worker.monitor.disk.checkInterval")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Interval between device monitor disk checks.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("30s")
+        });
 
-    pub static WORKER_DISK_MONITOR_SYS_BLOCK_DIR: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.disk.sys.block.dir")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Directory where Linux block device information is stored.")
-            .string_conf()
-            .create_with_default("/sys/block".to_string())
-    });
+    pub static WORKER_DISK_MONITOR_SYS_BLOCK_DIR: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.disk.sys.block.dir")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Directory where Linux block device information is stored.")
+                .string_conf()
+                .create_with_default("/sys/block".to_string())
+        });
 
-    pub static WORKER_DISK_MONITOR_NOTIFY_ERROR_THRESHOLD: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_DISK_MONITOR_NOTIFY_ERROR_THRESHOLD: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.monitor.disk.notifyError.threshold")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -2757,8 +2809,8 @@ pub mod entries {
                 .create_with_default(64)
         });
 
-    pub static WORKER_DISK_MONITOR_NOTIFY_ERROR_EXPIRE_TIMEOUT: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_DISK_MONITOR_NOTIFY_ERROR_EXPIRE_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.monitor.disk.notifyError.expireTimeout")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -2769,55 +2821,60 @@ pub mod entries {
 
     // ---- Memory Manager, Read Buffer, & Memory File Storage ----
 
-    pub static WORKER_DIRECT_MEMORY_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.memory.check.interval")
-            .with_alternative("celeborn.worker.memory.checkInterval")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Interval of worker direct memory checking.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("10ms")
-    });
+    pub static WORKER_DIRECT_MEMORY_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.memory.check.interval")
+                .with_alternative("celeborn.worker.memory.checkInterval")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Interval of worker direct memory checking.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("10ms")
+        });
 
-    pub static WORKER_PINNED_MEMORY_CHECK_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.pinnedMemory.check.enabled")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Whether MemoryManager checks if worker should resume by pinned memory used.")
-            .boolean_conf()
-            .create_with_default_string("true")
-    });
+    pub static WORKER_PINNED_MEMORY_CHECK_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.pinnedMemory.check.enabled")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Whether MemoryManager checks if worker should resume by pinned memory used.")
+                .boolean_conf()
+                .create_with_default_string("true")
+        });
 
-    pub static WORKER_PINNED_MEMORY_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.pinnedMemory.check.interval")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Interval of worker direct pinned memory checking.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("10s")
-    });
+    pub static WORKER_PINNED_MEMORY_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.pinnedMemory.check.interval")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Interval of worker direct pinned memory checking.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("10s")
+        });
 
-    pub static WORKER_PINNED_MEMORY_RESUME_KEEP_TIME: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.pinnedMemory.resumeKeepTime")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Time to stay in resume state after resumeByPinnedMemory.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("1s")
-    });
+    pub static WORKER_PINNED_MEMORY_RESUME_KEEP_TIME: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.pinnedMemory.resumeKeepTime")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Time to stay in resume state after resumeByPinnedMemory.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("1s")
+        });
 
-    pub static WORKER_DIRECT_MEMORY_REPORT_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.monitor.memory.report.interval")
-            .with_alternative("celeborn.worker.memory.reportInterval")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Interval of worker direct memory tracker reporting to log (seconds).")
-            .time_conf(TimeUnit::Seconds)
-            .create_with_default_string("10s")
-    });
+    pub static WORKER_DIRECT_MEMORY_REPORT_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.monitor.memory.report.interval")
+                .with_alternative("celeborn.worker.memory.reportInterval")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Interval of worker direct memory tracker reporting to log (seconds).")
+                .time_conf(TimeUnit::Seconds)
+                .create_with_default_string("10s")
+        });
 
-    pub static WORKER_DIRECT_MEMORY_TRIM_CHANNEL_WAIT_INTERVAL: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_DIRECT_MEMORY_TRIM_CHANNEL_WAIT_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.monitor.memory.trimChannelWaitInterval")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -2826,8 +2883,8 @@ pub mod entries {
                 .create_with_default_string("1s")
         });
 
-    pub static WORKER_DIRECT_MEMORY_TRIM_FLUSH_WAIT_INTERVAL: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_DIRECT_MEMORY_TRIM_FLUSH_WAIT_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.monitor.memory.trimFlushWaitInterval")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -2836,8 +2893,8 @@ pub mod entries {
                 .create_with_default_string("1s")
         });
 
-    pub static WORKER_DIRECT_MEMORY_RATIO_FOR_READ_BUFFER: Lazy<ConfigEntry<f64>> =
-        Lazy::new(|| {
+    pub static WORKER_DIRECT_MEMORY_RATIO_FOR_READ_BUFFER: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.directMemoryRatioForReadBuffer")
                 .categories(["worker"])
                 .version("0.2.0")
@@ -2846,8 +2903,8 @@ pub mod entries {
                 .create_with_default(0.35)
         });
 
-    pub static WORKER_DIRECT_MEMORY_RATIO_FOR_MEMORY_FILE_STORAGE: Lazy<ConfigEntry<f64>> =
-        Lazy::new(|| {
+    pub static WORKER_DIRECT_MEMORY_RATIO_FOR_MEMORY_FILE_STORAGE: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.directMemoryRatioForMemoryFileStorage")
                 .categories(["worker"])
                 .version("0.5.0")
@@ -2856,17 +2913,18 @@ pub mod entries {
                 .create_with_default(0.0)
         });
 
-    pub static WORKER_DIRECT_MEMORY_RATIO_PAUSE_RECEIVE: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.directMemoryRatioToPauseReceive")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Direct memory ratio limit to pause receiving push data from clients.")
-            .double_conf()
-            .create_with_default(0.85)
-    });
+    pub static WORKER_DIRECT_MEMORY_RATIO_PAUSE_RECEIVE: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.directMemoryRatioToPauseReceive")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Direct memory ratio limit to pause receiving push data from clients.")
+                .double_conf()
+                .create_with_default(0.85)
+        });
 
-    pub static WORKER_DIRECT_MEMORY_RATIO_PAUSE_REPLICATE: Lazy<ConfigEntry<f64>> =
-        Lazy::new(|| {
+    pub static WORKER_DIRECT_MEMORY_RATIO_PAUSE_REPLICATE: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.directMemoryRatioToPauseReplicate")
                 .categories(["worker"])
                 .version("0.2.0")
@@ -2875,67 +2933,73 @@ pub mod entries {
                 .create_with_default(0.95)
         });
 
-    pub static WORKER_DIRECT_MEMORY_RATIO_RESUME: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.directMemoryRatioToResume")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Direct memory ratio below which worker resumes.")
-            .double_conf()
-            .create_with_default(0.7)
-    });
-
-    pub static WORKER_PINNED_MEMORY_RATIO_RESUME: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.pinnedMemoryRatioToResume")
-            .categories(["worker"])
-            .version("0.6.0")
-            .doc("Pinned memory ratio below which worker resumes.")
-            .double_conf()
-            .create_with_default(0.3)
-    });
-
-    pub static WORKER_MEMORY_FILE_STORAGE_MAX_FILE_SIZE: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.memoryFileStorage.maxFileSize")
-            .categories(["worker"])
-            .version("0.5.0")
-            .doc("Max size for a memory storage file (must be < 2GB).")
-            .bytes_conf(ByteUnit::Byte)
-            .check_value(
-                |&v| v < i64::from(i32::MAX),
-                "A single memory storage file can not be larger than 2GB",
-            )
-            .create_with_default_string("8MB")
-    });
-
-    pub static WORKER_MEMORY_FILE_STORAGE_EVICT_AGGRESSIVE_MODE_ENABLED: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
-            build_conf("celeborn.worker.memoryFileStorage.evict.aggressiveMode.enabled")
+    pub static WORKER_DIRECT_MEMORY_RATIO_RESUME: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.directMemoryRatioToResume")
                 .categories(["worker"])
-                .version("0.5.1")
-                .doc("Evict memory shuffle files aggressively when worker is PAUSED.")
-                .boolean_conf()
-                .create_with_default(false)
+                .version("0.2.0")
+                .doc("Direct memory ratio below which worker resumes.")
+                .double_conf()
+                .create_with_default(0.7)
         });
 
-    pub static WORKER_MEMORY_FILE_STORAGE_EVICT_RATIO: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.memoryFileStorage.evict.ratio")
+    pub static WORKER_PINNED_MEMORY_RATIO_RESUME: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.pinnedMemoryRatioToResume")
+                .categories(["worker"])
+                .version("0.6.0")
+                .doc("Pinned memory ratio below which worker resumes.")
+                .double_conf()
+                .create_with_default(0.3)
+        });
+
+    pub static WORKER_MEMORY_FILE_STORAGE_MAX_FILE_SIZE: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.memoryFileStorage.maxFileSize")
+                .categories(["worker"])
+                .version("0.5.0")
+                .doc("Max size for a memory storage file (must be < 2GB).")
+                .bytes_conf(ByteUnit::Byte)
+                .check_value(
+                    |&v| v < i64::from(i32::MAX),
+                    "A single memory storage file can not be larger than 2GB",
+                )
+                .create_with_default_string("8MB")
+        });
+
+    pub static WORKER_MEMORY_FILE_STORAGE_EVICT_AGGRESSIVE_MODE_ENABLED: LazyLock<
+        ConfigEntry<bool>,
+    > = LazyLock::new(|| {
+        build_conf("celeborn.worker.memoryFileStorage.evict.aggressiveMode.enabled")
             .categories(["worker"])
             .version("0.5.1")
-            .doc("Memory storage usage ratio above which memory files are evicted.")
-            .double_conf()
-            .create_with_default(0.5)
-    });
-
-    pub static WORKER_PUSH_DATA_MERGE_BUFFER_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.pushdata.mergeBuffer.enabled")
-            .categories(["worker"])
-            .version("0.6.2")
-            .doc("Enable merging low-utilization push data body buffers before write.")
+            .doc("Evict memory shuffle files aggressively when worker is PAUSED.")
             .boolean_conf()
             .create_with_default(false)
     });
 
-    pub static WORKER_DIRECT_MEMORY_RATIO_TO_MERGE_BUFFER: Lazy<ConfigEntry<f64>> =
-        Lazy::new(|| {
+    pub static WORKER_MEMORY_FILE_STORAGE_EVICT_RATIO: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.memoryFileStorage.evict.ratio")
+                .categories(["worker"])
+                .version("0.5.1")
+                .doc("Memory storage usage ratio above which memory files are evicted.")
+                .double_conf()
+                .create_with_default(0.5)
+        });
+
+    pub static WORKER_PUSH_DATA_MERGE_BUFFER_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.pushdata.mergeBuffer.enabled")
+                .categories(["worker"])
+                .version("0.6.2")
+                .doc("Enable merging low-utilization push data body buffers before write.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
+
+    pub static WORKER_DIRECT_MEMORY_RATIO_TO_MERGE_BUFFER: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.directMemoryRatioToMergeBuffer")
                 .categories(["worker"])
                 .version("0.6.2")
@@ -2944,26 +3008,28 @@ pub mod entries {
                 .create_with_default(0.4)
         });
 
-    pub static WORKER_PARTITION_READ_BUFFERS_MIN: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.partition.initial.readBuffersMin")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Min number of initial read buffers.")
-            .int_conf()
-            .create_with_default(1)
-    });
+    pub static WORKER_PARTITION_READ_BUFFERS_MIN: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.partition.initial.readBuffersMin")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Min number of initial read buffers.")
+                .int_conf()
+                .create_with_default(1)
+        });
 
-    pub static WORKER_PARTITION_READ_BUFFERS_MAX: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.partition.initial.readBuffersMax")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Max number of initial read buffers.")
-            .int_conf()
-            .create_with_default(1024)
-    });
+    pub static WORKER_PARTITION_READ_BUFFERS_MAX: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.partition.initial.readBuffersMax")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Max number of initial read buffers.")
+                .int_conf()
+                .create_with_default(1024)
+        });
 
-    pub static WORKER_BUFFERSTREAM_THREADS_PER_MOUNTPOINT: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_BUFFERSTREAM_THREADS_PER_MOUNTPOINT: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.bufferStream.threadsPerMountpoint")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -2972,7 +3038,7 @@ pub mod entries {
                 .create_with_default(8)
         });
 
-    pub static WORKER_READBUFFER_ALLOCATIONWAIT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_READBUFFER_ALLOCATIONWAIT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.readBuffer.allocationWait")
             .categories(["worker"])
             .version("0.3.0")
@@ -2981,16 +3047,17 @@ pub mod entries {
             .create_with_default_string("50ms")
     });
 
-    pub static WORKER_READBUFFER_PROCESS_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.readBuffer.processTimeout")
-            .categories(["worker"])
-            .version("0.6.2")
-            .doc("Timeout for buffer dispatcher to process a read buffer request (ns).")
-            .time_conf(TimeUnit::Nanoseconds)
-            .create_with_default_string("600s")
-    });
+    pub static WORKER_READBUFFER_PROCESS_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.readBuffer.processTimeout")
+                .categories(["worker"])
+                .version("0.6.2")
+                .doc("Timeout for buffer dispatcher to process a read buffer request (ns).")
+                .time_conf(TimeUnit::Nanoseconds)
+                .create_with_default_string("600s")
+        });
 
-    pub static WORKER_READBUFFER_TARGET_RATIO: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
+    pub static WORKER_READBUFFER_TARGET_RATIO: LazyLock<ConfigEntry<f64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.readBuffer.target.ratio")
             .categories(["worker"])
             .version("0.3.0")
@@ -2999,17 +3066,18 @@ pub mod entries {
             .create_with_default(0.9)
     });
 
-    pub static WORKER_READBUFFER_TARGET_UPDATE_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.readBuffer.target.updateInterval")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Interval for MemoryManager to recalculate read buffer target memory.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("100ms")
-    });
+    pub static WORKER_READBUFFER_TARGET_UPDATE_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.readBuffer.target.updateInterval")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Interval for MemoryManager to recalculate read buffer target memory.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("100ms")
+        });
 
-    pub static WORKER_READBUFFER_TARGET_NOTIFY_THRESHOLD: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_READBUFFER_TARGET_NOTIFY_THRESHOLD: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.readBuffer.target.changeThreshold")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -3018,38 +3086,41 @@ pub mod entries {
                 .create_with_default_string("1mb")
         });
 
-    pub static WORKER_READBUFFERS_TOTRIGGERREAD_MIN: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
-        build_conf("celeborn.worker.readBuffer.toTriggerReadMin")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Min buffers count for map data partition to trigger read.")
-            .int_conf()
-            .create_with_default(32)
-    });
+    pub static WORKER_READBUFFERS_TOTRIGGERREAD_MIN: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.readBuffer.toTriggerReadMin")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Min buffers count for map data partition to trigger read.")
+                .int_conf()
+                .create_with_default(32)
+        });
 
-    pub static WORKER_READBUFFER_CHECK_THREAD_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.readBufferDispatcherThreadWatchdog.checkInterval")
-            .categories(["worker"])
-            .version("0.5.2")
-            .internal()
-            .doc("Interval for checking read buffer dispatcher thread (0 disables).")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default(0)
-    });
+    pub static WORKER_READBUFFER_CHECK_THREAD_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.readBufferDispatcherThreadWatchdog.checkInterval")
+                .categories(["worker"])
+                .version("0.5.2")
+                .internal()
+                .doc("Interval for checking read buffer dispatcher thread (0 disables).")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default(0)
+        });
 
     // ---- Congestion Control ----
 
-    pub static WORKER_CONGESTION_CONTROL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.congestionControl.enabled")
-            .categories(["worker"])
-            .version("0.3.0")
-            .doc("Whether to enable congestion control.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static WORKER_CONGESTION_CONTROL_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.congestionControl.enabled")
+                .categories(["worker"])
+                .version("0.3.0")
+                .doc("Whether to enable congestion control.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static WORKER_CONGESTION_CONTROL_SAMPLE_TIME_WINDOW: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_CONGESTION_CONTROL_SAMPLE_TIME_WINDOW: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.congestionControl.sample.time.window")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -3058,8 +3129,8 @@ pub mod entries {
                 .create_with_default_string("10s")
         });
 
-    pub static WORKER_CONGESTION_CONTROL_DISK_BUFFER_LOW_WATERMARK: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_CONGESTION_CONTROL_DISK_BUFFER_LOW_WATERMARK: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.congestionControl.diskBuffer.low.watermark")
                 .with_alternative("celeborn.worker.congestionControl.low.watermark")
                 .categories(["worker"])
@@ -3071,8 +3142,8 @@ pub mod entries {
                 .create_with_default(i64::MAX)
         });
 
-    pub static WORKER_CONGESTION_CONTROL_DISK_BUFFER_HIGH_WATERMARK: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_CONGESTION_CONTROL_DISK_BUFFER_HIGH_WATERMARK: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.congestionControl.diskBuffer.high.watermark")
                 .with_alternative("celeborn.worker.congestionControl.high.watermark")
                 .categories(["worker"])
@@ -3082,29 +3153,31 @@ pub mod entries {
                 .create_with_default(i64::MAX)
         });
 
-    pub static WORKER_CONGESTION_CONTROL_USER_PRODUCE_SPEED_LOW_WATERMARK: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
-            build_conf("celeborn.worker.congestionControl.userProduceSpeed.low.watermark")
-                .categories(["worker"])
-                .version("0.6.0")
-                .doc("Stop congestion for users whose produce byte speed is below this threshold.")
-                .bytes_conf(ByteUnit::Byte)
-                .create_with_default(i64::MAX)
-        });
-
-    pub static WORKER_CONGESTION_CONTROL_USER_PRODUCE_SPEED_HIGH_WATERMARK: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
-            build_conf("celeborn.worker.congestionControl.userProduceSpeed.high.watermark")
-                .categories(["worker"])
-                .version("0.6.0")
-                .doc("Start congestion for users whose produce byte speed exceeds this threshold.")
-                .bytes_conf(ByteUnit::Byte)
-                .create_with_default(i64::MAX)
-        });
-
-    pub static WORKER_CONGESTION_CONTROL_WORKER_PRODUCE_SPEED_LOW_WATERMARK: Lazy<
+    pub static WORKER_CONGESTION_CONTROL_USER_PRODUCE_SPEED_LOW_WATERMARK: LazyLock<
         ConfigEntry<i64>,
-    > = Lazy::new(|| {
+    > = LazyLock::new(|| {
+        build_conf("celeborn.worker.congestionControl.userProduceSpeed.low.watermark")
+            .categories(["worker"])
+            .version("0.6.0")
+            .doc("Stop congestion for users whose produce byte speed is below this threshold.")
+            .bytes_conf(ByteUnit::Byte)
+            .create_with_default(i64::MAX)
+    });
+
+    pub static WORKER_CONGESTION_CONTROL_USER_PRODUCE_SPEED_HIGH_WATERMARK: LazyLock<
+        ConfigEntry<i64>,
+    > = LazyLock::new(|| {
+        build_conf("celeborn.worker.congestionControl.userProduceSpeed.high.watermark")
+            .categories(["worker"])
+            .version("0.6.0")
+            .doc("Start congestion for users whose produce byte speed exceeds this threshold.")
+            .bytes_conf(ByteUnit::Byte)
+            .create_with_default(i64::MAX)
+    });
+
+    pub static WORKER_CONGESTION_CONTROL_WORKER_PRODUCE_SPEED_LOW_WATERMARK: LazyLock<
+        ConfigEntry<i64>,
+    > = LazyLock::new(|| {
         build_conf("celeborn.worker.congestionControl.workerProduceSpeed.low.watermark")
             .categories(["worker"])
             .version("0.6.0")
@@ -3113,9 +3186,9 @@ pub mod entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static WORKER_CONGESTION_CONTROL_WORKER_PRODUCE_SPEED_HIGH_WATERMARK: Lazy<
+    pub static WORKER_CONGESTION_CONTROL_WORKER_PRODUCE_SPEED_HIGH_WATERMARK: LazyLock<
         ConfigEntry<i64>,
-    > = Lazy::new(|| {
+    > = LazyLock::new(|| {
         build_conf("celeborn.worker.congestionControl.workerProduceSpeed.high.watermark")
             .categories(["worker"])
             .version("0.6.0")
@@ -3124,8 +3197,8 @@ pub mod entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static WORKER_CONGESTION_CONTROL_USER_INACTIVE_INTERVAL: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
+    pub static WORKER_CONGESTION_CONTROL_USER_INACTIVE_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.congestionControl.user.inactive.interval")
                 .categories(["worker"])
                 .version("0.3.0")
@@ -3134,45 +3207,49 @@ pub mod entries {
                 .create_with_default_string("10min")
         });
 
-    pub static WORKER_CONGESTION_CONTROL_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.congestionControl.check.interval")
-            .categories(["worker"])
-            .version("0.3.2")
-            .doc("Interval at which worker checks congestion when enabled.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("10ms")
-    });
+    pub static WORKER_CONGESTION_CONTROL_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.congestionControl.check.interval")
+                .categories(["worker"])
+                .version("0.3.2")
+                .doc("Interval at which worker checks congestion when enabled.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("10ms")
+        });
 
     // ---- Decommission & Graceful Shutdown / Recovery ----
 
-    pub static WORKER_DECOMMISSION_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.decommission.checkInterval")
+    pub static WORKER_DECOMMISSION_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.decommission.checkInterval")
             .categories(["worker"])
             .version("0.4.0")
             .doc("Interval for checking whether all shuffles expired during worker decommission.")
             .time_conf(TimeUnit::Milliseconds)
             .create_with_default_string("30s")
-    });
+        });
 
-    pub static WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.decommission.forceExitTimeout")
-            .categories(["worker"])
-            .version("0.4.0")
-            .doc("Wait time for all shuffles to expire during worker decommission.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("6h")
-    });
+    pub static WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.decommission.forceExitTimeout")
+                .categories(["worker"])
+                .version("0.4.0")
+                .doc("Wait time for all shuffles to expire during worker decommission.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("6h")
+        });
 
-    pub static WORKER_GRACEFUL_SHUTDOWN_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.worker.graceful.shutdown.enabled")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("When true, worker waits for released slots and persists recovery metadata.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static WORKER_GRACEFUL_SHUTDOWN_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.graceful.shutdown.enabled")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("When true, worker waits for released slots and persists recovery metadata.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static WORKER_GRACEFUL_SHUTDOWN_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_GRACEFUL_SHUTDOWN_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.graceful.shutdown.timeout")
             .categories(["worker"])
             .version("0.2.0")
@@ -3181,36 +3258,40 @@ pub mod entries {
             .create_with_default_string("600s")
     });
 
-    pub static WORKER_CHECK_SLOTS_FINISHED_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.graceful.shutdown.checkSlotsFinished.interval")
+    pub static WORKER_CHECK_SLOTS_FINISHED_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(
+        || {
+            build_conf("celeborn.worker.graceful.shutdown.checkSlotsFinished.interval")
             .categories(["worker"])
             .version("0.2.0")
             .doc("Interval for checking whether released slots are finished during graceful shutdown.")
             .time_conf(TimeUnit::Milliseconds)
             .create_with_default_string("1s")
-    });
+        },
+    );
 
-    pub static WORKER_CHECK_SLOTS_FINISHED_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Timeout waiting for released slots to finish during graceful shutdown.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("480s")
-    });
+    pub static WORKER_CHECK_SLOTS_FINISHED_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.graceful.shutdown.checkSlotsFinished.timeout")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Timeout waiting for released slots to finish during graceful shutdown.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("480s")
+        });
 
-    pub static WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.graceful.shutdown.recoverPath")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Path to store crash-recovery metadata DB.")
-            .string_conf()
-            .transform(|s| s.replace("<tmp>", &temp_dir_string()))
-            .create_with_default("<tmp>/recover".to_string())
-    });
+    pub static WORKER_GRACEFUL_SHUTDOWN_RECOVER_PATH: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.graceful.shutdown.recoverPath")
+                .categories(["worker"])
+                .version("0.2.0")
+                .doc("Path to store crash-recovery metadata DB.")
+                .string_conf()
+                .transform(|s| s.replace("<tmp>", &temp_dir_string()))
+                .create_with_default("<tmp>/recover".to_string())
+        });
 
-    pub static WORKER_GRACEFUL_SHUTDOWN_RECOVER_DB_BACKEND: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static WORKER_GRACEFUL_SHUTDOWN_RECOVER_DB_BACKEND: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.graceful.shutdown.recoverDbBackend")
                 .categories(["worker"])
                 .version("0.4.0")
@@ -3221,8 +3302,8 @@ pub mod entries {
                 .create_with_default("ROCKSDB".to_string())
         });
 
-    pub static WORKER_RECOVERDB_ROCKSDB_AUTORECOVERY_ENABLED: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static WORKER_RECOVERDB_ROCKSDB_AUTORECOVERY_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.graceful.shutdown.recoverDb.rocksdb.autoRecovery.enabled")
                 .categories(["worker"])
                 .version("0.7.0")
@@ -3231,19 +3312,20 @@ pub mod entries {
                 .create_with_default(false)
         });
 
-    pub static WORKER_RECOVERDB_ROCKSDB_COMPRESSION: Lazy<ConfigEntry<String>> = Lazy::new(|| {
-        build_conf("celeborn.worker.graceful.shutdown.recoverDb.rocksdb.compression")
-            .categories(["worker"])
-            .version("0.7.0")
-            .doc("Compression type for recover DB upper levels.")
-            .string_conf()
-            .transform(|s| s.to_ascii_uppercase())
-            .check_values(ROCKSDB_COMPRESSION_TYPES.iter().map(|s| (*s).to_string()))
-            .create_with_default("LZ4_COMPRESSION".to_string())
-    });
+    pub static WORKER_RECOVERDB_ROCKSDB_COMPRESSION: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.graceful.shutdown.recoverDb.rocksdb.compression")
+                .categories(["worker"])
+                .version("0.7.0")
+                .doc("Compression type for recover DB upper levels.")
+                .string_conf()
+                .transform(|s| s.to_ascii_uppercase())
+                .check_values(ROCKSDB_COMPRESSION_TYPES.iter().map(|s| (*s).to_string()))
+                .create_with_default("LZ4_COMPRESSION".to_string())
+        });
 
-    pub static WORKER_RECOVERDB_ROCKSDB_BOTTOMMOST_COMPRESSION: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static WORKER_RECOVERDB_ROCKSDB_BOTTOMMOST_COMPRESSION: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.graceful.shutdown.recoverDb.rocksdb.bottommostCompression")
                 .categories(["worker"])
                 .version("0.7.0")
@@ -3254,8 +3336,8 @@ pub mod entries {
                 .create_with_default("ZSTD_COMPRESSION".to_string())
         });
 
-    pub static WORKER_RECOVERDB_ROCKSDB_BLOOMFILTER_BITSPERKEY: Lazy<ConfigEntry<f64>> =
-        Lazy::new(|| {
+    pub static WORKER_RECOVERDB_ROCKSDB_BLOOMFILTER_BITSPERKEY: LazyLock<ConfigEntry<f64>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.graceful.shutdown.recoverDb.rocksdb.bloomFilter.bitsPerKey")
                 .categories(["worker"])
                 .version("0.7.0")
@@ -3264,27 +3346,29 @@ pub mod entries {
                 .create_with_default(10.0)
         });
 
-    pub static WORKER_PARTITION_SORTER_SHUTDOWN_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.graceful.shutdown.partitionSorter.shutdownTimeout")
-            .categories(["worker"])
-            .version("0.2.0")
-            .doc("Wait time for sorting partition files during worker graceful shutdown.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("120s")
-    });
-
-    pub static WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL: Lazy<ConfigEntry<i64>> =
-        Lazy::new(|| {
-            build_conf("celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval")
+    pub static WORKER_PARTITION_SORTER_SHUTDOWN_TIMEOUT: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.graceful.shutdown.partitionSorter.shutdownTimeout")
                 .categories(["worker"])
-                .version("0.3.1")
-                .doc("Interval for worker to flush committed file infos into recovery DB.")
+                .version("0.2.0")
+                .doc("Wait time for sorting partition files during worker graceful shutdown.")
                 .time_conf(TimeUnit::Milliseconds)
-                .create_with_default_string("5s")
+                .create_with_default_string("120s")
         });
 
-    pub static WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_SYNC: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_INTERVAL: LazyLock<
+        ConfigEntry<i64>,
+    > = LazyLock::new(|| {
+        build_conf("celeborn.worker.graceful.shutdown.saveCommittedFileInfo.interval")
+            .categories(["worker"])
+            .version("0.3.1")
+            .doc("Interval for worker to flush committed file infos into recovery DB.")
+            .time_conf(TimeUnit::Milliseconds)
+            .create_with_default_string("5s")
+    });
+
+    pub static WORKER_GRACEFUL_SHUTDOWN_SAVE_COMMITTED_FILEINFO_SYNC: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.graceful.shutdown.saveCommittedFileInfo.sync")
                 .categories(["worker"])
                 .version("0.3.1")
@@ -3293,8 +3377,8 @@ pub mod entries {
                 .create_with_default(false)
         });
 
-    pub static WORKER_GRACEFUL_SHUTDOWN_DB_DELETE_FAILURE_POLICY: Lazy<ConfigEntry<String>> =
-        Lazy::new(|| {
+    pub static WORKER_GRACEFUL_SHUTDOWN_DB_DELETE_FAILURE_POLICY: LazyLock<ConfigEntry<String>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.graceful.shutdown.dbDeleteFailurePolicy")
                 .categories(["worker"])
                 .version("0.7.0")
@@ -3307,7 +3391,7 @@ pub mod entries {
 
     // ---- Push / Fetch Heartbeats, Connections, Profiler, Quake ----
 
-    pub static WORKER_PUSH_HEARTBEAT_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_PUSH_HEARTBEAT_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.push.heartbeat.enabled")
             .categories(["worker"])
             .version("0.3.0")
@@ -3316,8 +3400,8 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_PUSH_COMPOSITEBUFFER_MAXCOMPONENTS: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static WORKER_PUSH_COMPOSITEBUFFER_MAXCOMPONENTS: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.worker.push.compositeBuffer.maxComponents")
                 .internal()
                 .categories(["worker"])
@@ -3327,7 +3411,7 @@ pub mod entries {
                 .create_with_default(128)
         });
 
-    pub static WORKER_FETCH_HEARTBEAT_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_FETCH_HEARTBEAT_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.fetch.heartbeat.enabled")
             .categories(["worker"])
             .version("0.3.0")
@@ -3336,16 +3420,17 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_ACTIVE_CONNECTION_MAX: Lazy<OptionalConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.worker.activeConnection.max")
-            .categories(["worker"])
-            .version("0.3.1")
-            .doc("Max active connections before worker reports highWorkload in heartbeat.")
-            .long_conf()
-            .create_optional()
-    });
+    pub static WORKER_ACTIVE_CONNECTION_MAX: LazyLock<OptionalConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.worker.activeConnection.max")
+                .categories(["worker"])
+                .version("0.3.1")
+                .doc("Max active connections before worker reports highWorkload in heartbeat.")
+                .long_conf()
+                .create_optional()
+        });
 
-    pub static WORKER_JVM_PROFILER_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_JVM_PROFILER_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmProfiler.enabled")
             .categories(["worker"])
             .version("0.5.0")
@@ -3354,7 +3439,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_JVM_PROFILER_OPTIONS: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static WORKER_JVM_PROFILER_OPTIONS: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmProfiler.options")
             .categories(["worker"])
             .version("0.5.0")
@@ -3365,7 +3450,7 @@ pub mod entries {
             )
     });
 
-    pub static WORKER_JVM_PROFILER_LOCAL_DIR: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static WORKER_JVM_PROFILER_LOCAL_DIR: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmProfiler.localDir")
             .categories(["worker"])
             .version("0.5.0")
@@ -3374,7 +3459,7 @@ pub mod entries {
             .create_with_default(".".to_string())
     });
 
-    pub static WORKER_JVM_QUAKE_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.enabled")
             .categories(["worker"])
             .version("0.4.0")
@@ -3383,7 +3468,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static WORKER_JVM_QUAKE_CHECK_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_CHECK_INTERVAL: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.check.interval")
             .categories(["worker"])
             .version("0.4.0")
@@ -3392,7 +3477,7 @@ pub mod entries {
             .create_with_default_string("1s")
     });
 
-    pub static WORKER_JVM_QUAKE_RUNTIME_WEIGHT: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_RUNTIME_WEIGHT: LazyLock<ConfigEntry<f64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.runtimeWeight")
             .categories(["worker"])
             .version("0.4.0")
@@ -3401,7 +3486,7 @@ pub mod entries {
             .create_with_default(5.0)
     });
 
-    pub static WORKER_JVM_QUAKE_DUMP_THRESHOLD: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_DUMP_THRESHOLD: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.dump.threshold")
             .categories(["worker"])
             .version("0.4.0")
@@ -3410,7 +3495,7 @@ pub mod entries {
             .create_with_default_string("30s")
     });
 
-    pub static WORKER_JVM_QUAKE_KILL_THRESHOLD: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_KILL_THRESHOLD: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.kill.threshold")
             .categories(["worker"])
             .version("0.4.0")
@@ -3419,7 +3504,7 @@ pub mod entries {
             .create_with_default_string("60s")
     });
 
-    pub static WORKER_JVM_QUAKE_DUMP_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_DUMP_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.dump.enabled")
             .categories(["worker"])
             .version("0.4.0")
@@ -3428,7 +3513,7 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static WORKER_JVM_QUAKE_DUMP_PATH: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_DUMP_PATH: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.dump.path")
             .categories(["worker"])
             .version("0.4.0")
@@ -3441,7 +3526,7 @@ pub mod entries {
             .create_with_default("<tmp>/jvm-quake/dump/<pid>".to_string())
     });
 
-    pub static WORKER_JVM_QUAKE_EXIT_CODE: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static WORKER_JVM_QUAKE_EXIT_CODE: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.worker.jvmQuake.exitCode")
             .categories(["worker"])
             .version("0.4.0")
@@ -3452,7 +3537,7 @@ pub mod entries {
 
     // ---- Metrics System ----
 
-    pub static METRICS_CONF: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static METRICS_CONF: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.conf")
             .categories(["metrics"])
             .version("0.3.0")
@@ -3461,7 +3546,7 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static METRICS_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static METRICS_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.enabled")
             .categories(["metrics"])
             .version("0.2.0")
@@ -3470,7 +3555,7 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static METRICS_SAMPLE_RATE: Lazy<ConfigEntry<f64>> = Lazy::new(|| {
+    pub static METRICS_SAMPLE_RATE: LazyLock<ConfigEntry<f64>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.sample.rate")
             .categories(["metrics"])
             .version("0.2.0")
@@ -3480,7 +3565,7 @@ pub mod entries {
             .create_with_default(1.0)
     });
 
-    pub static METRICS_SLIDING_WINDOW_SIZE: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static METRICS_SLIDING_WINDOW_SIZE: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.timer.slidingWindow.size")
             .categories(["metrics"])
             .version("0.2.0")
@@ -3489,16 +3574,17 @@ pub mod entries {
             .create_with_default(4096)
     });
 
-    pub static METRICS_COLLECT_CRITICAL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.metrics.collectPerfCritical.enabled")
-            .categories(["metrics"])
-            .version("0.2.0")
-            .doc("Whether to collect performance-critical metrics.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static METRICS_COLLECT_CRITICAL_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.metrics.collectPerfCritical.enabled")
+                .categories(["metrics"])
+                .version("0.2.0")
+                .doc("Whether to collect performance-critical metrics.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static METRICS_CAPACITY: Lazy<ConfigEntry<i32>> = Lazy::new(|| {
+    pub static METRICS_CAPACITY: LazyLock<ConfigEntry<i32>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.capacity")
             .categories(["metrics"])
             .version("0.2.0")
@@ -3507,7 +3593,7 @@ pub mod entries {
             .create_with_default(4096)
     });
 
-    pub static METRICS_EXTRA_LABELS: Lazy<ConfigEntry<Vec<String>>> = Lazy::new(|| {
+    pub static METRICS_EXTRA_LABELS: LazyLock<ConfigEntry<Vec<String>>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.extraLabels")
             .categories(["metrics"])
             .version("0.3.0")
@@ -3521,8 +3607,8 @@ pub mod entries {
             .create_with_default(Vec::new())
     });
 
-    pub static METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_COUNT: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_COUNT: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.metrics.worker.app.topResourceConsumption.count")
                 .categories(["metrics"])
                 .version("0.6.0")
@@ -3531,9 +3617,9 @@ pub mod entries {
                 .create_with_default(0)
         });
 
-    pub static METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_BYTES_WRITTEN_THRESHOLD: Lazy<
+    pub static METRICS_WORKER_APP_TOP_RESOURCE_CONSUMPTION_BYTES_WRITTEN_THRESHOLD: LazyLock<
         ConfigEntry<i64>,
-    > = Lazy::new(|| {
+    > = LazyLock::new(|| {
         build_conf("celeborn.metrics.worker.app.topResourceConsumption.bytesWrittenThreshold")
             .categories(["metrics"])
             .version("0.6.0")
@@ -3542,8 +3628,8 @@ pub mod entries {
             .create_with_default(0)
     });
 
-    pub static METRICS_WORKER_PAUSE_SPENT_TIME_FORCE_APPEND_THRESHOLD: Lazy<ConfigEntry<i32>> =
-        Lazy::new(|| {
+    pub static METRICS_WORKER_PAUSE_SPENT_TIME_FORCE_APPEND_THRESHOLD: LazyLock<ConfigEntry<i32>> =
+        LazyLock::new(|| {
             build_conf("celeborn.metrics.worker.pauseSpentTime.forceAppend.threshold")
                 .categories(["metrics"])
                 .doc("Force append worker pause spent time threshold.")
@@ -3551,7 +3637,7 @@ pub mod entries {
                 .create_with_default(10)
         });
 
-    pub static METRICS_PROMETHEUS_PATH: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static METRICS_PROMETHEUS_PATH: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.prometheus.path")
             .categories(["metrics"])
             .version("0.4.0")
@@ -3561,7 +3647,7 @@ pub mod entries {
             .create_with_default("/metrics/prometheus".to_string())
     });
 
-    pub static METRICS_JSON_PATH: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static METRICS_JSON_PATH: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.json.path")
             .categories(["metrics"])
             .version("0.4.0")
@@ -3571,7 +3657,7 @@ pub mod entries {
             .create_with_default("/metrics/json".to_string())
     });
 
-    pub static METRICS_JSON_PRETTY_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static METRICS_JSON_PRETTY_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.metrics.json.pretty.enabled")
             .categories(["metrics"])
             .version("0.4.0")
@@ -3580,26 +3666,28 @@ pub mod entries {
             .create_with_default(true)
     });
 
-    pub static METRICS_WORKER_APP_LEVEL_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.metrics.worker.appLevel.enabled")
-            .categories(["metrics"])
-            .version("0.6.0")
-            .doc("When true, enable worker application-level metrics.")
-            .boolean_conf()
-            .create_with_default(true)
-    });
+    pub static METRICS_WORKER_APP_LEVEL_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.metrics.worker.appLevel.enabled")
+                .categories(["metrics"])
+                .version("0.6.0")
+                .doc("When true, enable worker application-level metrics.")
+                .boolean_conf()
+                .create_with_default(true)
+        });
 
-    pub static METRICS_LOGGERSINK_SCRAPE_INTERVAL: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
-        build_conf("celeborn.metrics.loggerSink.scrape.interval")
-            .categories(["metrics"])
-            .version("0.6.0")
-            .doc("Interval of logger sink to scrape its own metrics.")
-            .time_conf(TimeUnit::Milliseconds)
-            .create_with_default_string("30min")
-    });
+    pub static METRICS_LOGGERSINK_SCRAPE_INTERVAL: LazyLock<ConfigEntry<i64>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.metrics.loggerSink.scrape.interval")
+                .categories(["metrics"])
+                .version("0.6.0")
+                .doc("Interval of logger sink to scrape its own metrics.")
+                .time_conf(TimeUnit::Milliseconds)
+                .create_with_default_string("30min")
+        });
 
-    pub static METRICS_LOGGERSINK_SCRAPE_OUTPUT_ENABLED: Lazy<ConfigEntry<bool>> =
-        Lazy::new(|| {
+    pub static METRICS_LOGGERSINK_SCRAPE_OUTPUT_ENABLED: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
             build_conf("celeborn.metrics.loggerSink.output.enabled")
                 .categories(["metrics"])
                 .version("0.6.0")
@@ -3610,7 +3698,7 @@ pub mod entries {
 
     // ---- Redaction, Logging, Container Info, Worker Test Hooks ----
 
-    pub static SECRET_REDACTION_PATTERN: Lazy<ConfigEntry<Regex>> = Lazy::new(|| {
+    pub static SECRET_REDACTION_PATTERN: LazyLock<ConfigEntry<Regex>> = LazyLock::new(|| {
         build_conf("celeborn.redaction.regex")
             .categories(["master", "worker"])
             .version("0.5.0")
@@ -3619,7 +3707,7 @@ pub mod entries {
             .create_with_default(Regex::new(DEFAULT_REDACTION_REGEX).expect("valid default regex"))
     });
 
-    pub static LOG_CELEBORN_CONF_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static LOG_CELEBORN_CONF_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.logConf.enabled")
             .categories(["master", "worker"])
             .version("0.5.0")
@@ -3628,7 +3716,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static CONTAINER_INFO_PROVIDER: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static CONTAINER_INFO_PROVIDER: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.container.info.provider")
             .categories(["master", "worker"])
             .version("0.6.0")
@@ -3640,7 +3728,7 @@ pub mod entries {
             )
     });
 
-    pub static TEST_MOCK_COMMIT_FILES_FAILURE: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static TEST_MOCK_COMMIT_FILES_FAILURE: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         build_conf("celeborn.test.mockCommitFilesFailure")
             .internal()
             .categories(["test", "client", "worker"])
@@ -3650,7 +3738,7 @@ pub mod entries {
             .create_with_default(false)
     });
 
-    pub static CLIENT_PUSH_DATA_TIMEOUT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static CLIENT_PUSH_DATA_TIMEOUT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         build_conf("celeborn.client.push.timeout")
             .with_alternative("celeborn.push.data.timeout")
             .categories(["client"])
@@ -3664,28 +3752,30 @@ pub mod entries {
             .create_with_default_string("120s")
     });
 
-    pub static TEST_CLIENT_PUSH_PRIMARY_DATA_TIMEOUT: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.test.worker.pushPrimaryDataTimeout")
-            .with_alternative("celeborn.test.pushMasterDataTimeout")
-            .internal()
-            .categories(["test", "worker"])
-            .version("0.3.0")
-            .doc("Whether to test push primary data timeout.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static TEST_CLIENT_PUSH_PRIMARY_DATA_TIMEOUT: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.test.worker.pushPrimaryDataTimeout")
+                .with_alternative("celeborn.test.pushMasterDataTimeout")
+                .internal()
+                .categories(["test", "worker"])
+                .version("0.3.0")
+                .doc("Whether to test push primary data timeout.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static TEST_WORKER_PUSH_REPLICA_DATA_TIMEOUT: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.test.worker.pushReplicaDataTimeout")
-            .internal()
-            .categories(["test", "worker"])
-            .version("0.3.0")
-            .doc("Whether to test push replica data timeout.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static TEST_WORKER_PUSH_REPLICA_DATA_TIMEOUT: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.test.worker.pushReplicaDataTimeout")
+                .internal()
+                .categories(["test", "worker"])
+                .version("0.3.0")
+                .doc("Whether to test push replica data timeout.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 
-    pub static TEST_ALTERNATIVE: Lazy<OptionalConfigEntry<String>> = Lazy::new(|| {
+    pub static TEST_ALTERNATIVE: LazyLock<OptionalConfigEntry<String>> = LazyLock::new(|| {
         build_conf("celeborn.test.alternative.key")
             .with_alternative("celeborn.test.alternative.deprecatedKey")
             .internal()
@@ -3695,15 +3785,16 @@ pub mod entries {
             .create_optional()
     });
 
-    pub static TEST_RPC_ENDPOINT_VERIFIER_SEPARATE: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
-        build_conf("celeborn.test.RpcEndpointVerifier.separate.enabled")
-            .internal()
-            .categories(["test", "rpc"])
-            .version("0.7.0")
-            .doc("Test processing RpcEndpointVerifier requests separately.")
-            .boolean_conf()
-            .create_with_default(false)
-    });
+    pub static TEST_RPC_ENDPOINT_VERIFIER_SEPARATE: LazyLock<ConfigEntry<bool>> =
+        LazyLock::new(|| {
+            build_conf("celeborn.test.RpcEndpointVerifier.separate.enabled")
+                .internal()
+                .categories(["test", "rpc"])
+                .version("0.7.0")
+                .doc("Test processing RpcEndpointVerifier requests separately.")
+                .boolean_conf()
+                .create_with_default(false)
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -3739,7 +3830,7 @@ impl ConfCatalog {
     }
 }
 
-static CONF_CATALOG: Lazy<ConfCatalog> = Lazy::new(|| {
+static CONF_CATALOG: LazyLock<ConfCatalog> = LazyLock::new(|| {
     use entries::*;
     let mut catalog = ConfCatalog {
         entries_by_key: HashMap::new(),
