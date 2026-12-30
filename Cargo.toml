@@ -9,7 +9,7 @@ repository = "https://github.com/jafreck/celeborn-worker-rs"
 readme = "README.md"
 keywords = ["celeborn", "shuffle", "spark", "flink", "distributed"]
 categories = ["network-programming", "database-implementations"]
-exclude = ["/.github/", "/openapi/", "/deny.toml"]
+exclude = ["/.github/", "/openapi/", "/deny.toml", "/benchmarks/"]
 
 [[bin]]
 name = "celeborn-worker"
