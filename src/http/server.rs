@@ -31,7 +31,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
-use p12_keystore::KeyStore;
+use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
 use rustls::crypto::aws_lc_rs;
 use rustls::ServerConfig;
 use rustls_pki_types::pem::{Error as PemError, PemObject};
@@ -607,12 +607,13 @@ fn load_pkcs12_identity(
     password: &str,
     path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), HttpServerError> {
-    let keystore = KeyStore::from_pkcs12(raw, password).map_err(|err| {
-        HttpServerError::Tls(format!(
-            "Failed to parse PKCS#12 keystore '{}': {err}",
-            path.display()
-        ))
-    })?;
+    let keystore =
+        KeyStore::from_pkcs12(raw, password, Pkcs12ImportPolicy::Strict).map_err(|err| {
+            HttpServerError::Tls(format!(
+                "Failed to parse PKCS#12 keystore '{}': {err}",
+                path.display()
+            ))
+        })?;
 
     let (_, key_chain) = keystore.private_key_chain().ok_or_else(|| {
         HttpServerError::Tls(format!(
@@ -622,7 +623,7 @@ fn load_pkcs12_identity(
     })?;
 
     let certs: Vec<CertificateDer<'static>> = key_chain
-        .chain()
+        .certs()
         .iter()
         .map(|cert| CertificateDer::from(cert.as_der().to_vec()))
         .collect();
@@ -633,7 +634,7 @@ fn load_pkcs12_identity(
         )));
     }
 
-    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_chain.key().to_vec()));
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_chain.key().as_der().to_vec()));
     Ok((certs, key))
 }
 
@@ -1748,7 +1749,9 @@ mod tests {
     use crate::proto::domain::WorkerInfo;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine as _;
-    use p12_keystore::{Certificate as P12Certificate, KeyStoreEntry, PrivateKeyChain};
+    use p12_keystore::{
+        Certificate as P12Certificate, KeyStoreEntry, PrivateKey as P12PrivateKey, PrivateKeyChain,
+    };
     use rustls::ClientConfig;
     use rustls_pki_types::ServerName;
     use tempfile::TempDir;
@@ -1919,7 +1922,8 @@ VLyrgbIrAy60MFKjSoDtPUKlsZ6hRANCAATnEML7QEqGPFsTDRgejvzEXA2mi0M4
             .iter()
             .map(|c| P12Certificate::from_der(c.as_ref()).unwrap())
             .collect();
-        let key_chain = PrivateKeyChain::new(key.secret_der(), b"celeborn-test-key", p12_chain);
+        let p12_key = P12PrivateKey::from_der(key.secret_der()).unwrap();
+        let key_chain = PrivateKeyChain::new(b"celeborn-test-key".as_slice(), p12_key, p12_chain);
 
         let mut ks = KeyStore::new();
         ks.add_entry("celeborn-worker", KeyStoreEntry::PrivateKeyChain(key_chain));
