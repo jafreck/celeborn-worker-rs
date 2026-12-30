@@ -22,7 +22,7 @@ Migrated autonomously from upstream Java/Scala [apache/celeborn](https://github.
 
 ## Quickstart
 
-Requires Rust `>= 1.90` (2021 edition) and `protoc` (for `prost-build`).
+Requires Rust `>= 1.95` (2021 edition) and `protoc` (for `prost-build`).
 
 Install from crates.io (once published) or build the release worker binary from source:
 
