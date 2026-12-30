@@ -27,7 +27,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2270,6 +2270,15 @@ impl TierWriterCore {
     }
 
     #[inline]
+    fn with_memory_manager<R>(&self, f: impl FnOnce(&MemoryManager) -> R) -> Option<R> {
+        if let Some(ref mm) = self.memory_manager {
+            Some(f(mm))
+        } else {
+            MemoryManager::global_instance().map(|mm| f(&mm))
+        }
+    }
+
+    #[inline]
     fn ensure_not_closed(&self) -> io::Result<()> {
         if self.closed.load(Ordering::Acquire) {
             let err = already_closed_error(&self.filename);
@@ -2417,6 +2426,7 @@ pub struct MemoryTierWriter {
     core: TierWriterCore,
     memory_file_info: Arc<MemoryFileInfo>,
     memory_file_storage_max_file_size: i64,
+    buffered_bytes: AtomicUsize,
 }
 
 impl fmt::Debug for MemoryTierWriter {
@@ -2477,6 +2487,7 @@ impl MemoryTierWriter {
             core,
             memory_file_info,
             memory_file_storage_max_file_size,
+            buffered_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -2493,24 +2504,21 @@ impl MemoryTierWriter {
     }
 
     /// Returns the number of currently buffered bytes awaiting close or eviction.
+    #[inline]
     pub fn buffered_bytes(&self) -> usize {
-        self.core
-            .flush_lock
-            .lock()
-            .as_ref()
-            .map_or(0, FlushBuffer::readable_bytes)
+        self.buffered_bytes.load(Ordering::Acquire)
     }
 
     fn return_buffer_internal(&self, destroy: bool) {
         if destroy {
             let mut slot = self.core.flush_lock.lock();
             if let Some(mut buf) = slot.take() {
+                self.buffered_bytes.store(0, Ordering::Release);
                 let freed = buf.readable_bytes() as i64;
                 buf.clear();
                 if freed > 0 {
-                    if let Some(mm) = self.core.memory_manager() {
-                        mm.release_memory_file_storage(freed);
-                    }
+                    self.core
+                        .with_memory_manager(|mm| mm.release_memory_file_storage(freed));
                 }
             }
         }
@@ -2519,6 +2527,7 @@ impl MemoryTierWriter {
     fn close_streams(&self) {
         let mut slot = self.core.flush_lock.lock();
         if let Some(buf) = slot.take() {
+            self.buffered_bytes.store(0, Ordering::Release);
             let mut composite = CompositeBuffer::from_components(buf.components().iter().cloned());
             composite.consolidate();
             self.memory_file_info.set_buffer(composite);
@@ -2540,12 +2549,13 @@ impl TierWriter for MemoryTierWriter {
             self.core.ensure_not_closed()?;
             let buf = slot.get_or_insert_with(|| FlushBuffer::new(usize::MAX));
             buf.add_component(data);
+            self.buffered_bytes
+                .store(buf.readable_bytes(), Ordering::Release);
             // Memory tier writer does not produce async flush tasks; appending to the
             // composite buffer immediately counts as flushed.
             self.core.meta_handler.after_flush(num_bytes);
-            if let Some(mm) = self.core.memory_manager() {
-                mm.increment_memory_file_storage(num_bytes as i64);
-            }
+            self.core
+                .with_memory_manager(|mm| mm.increment_memory_file_storage(num_bytes as i64));
         }
         self.core.meta_handler.after_write(num_bytes)?;
         self.core.num_pending_writes.fetch_sub(1, Ordering::AcqRel);
@@ -2557,6 +2567,7 @@ impl TierWriter for MemoryTierWriter {
         Ok(())
     }
 
+    #[inline]
     fn need_evict(&self) -> bool {
         let buffered = self.buffered_bytes() as i64;
         buffered > self.memory_file_storage_max_file_size
@@ -2567,8 +2578,12 @@ impl TierWriter for MemoryTierWriter {
         let mut slot = self.core.flush_lock.lock();
         let mut from_memory_file_info = false;
         let buf = match slot.take() {
-            Some(b) if !b.is_empty() => b,
+            Some(b) if !b.is_empty() => {
+                self.buffered_bytes.store(0, Ordering::Release);
+                b
+            }
             _ => {
+                self.buffered_bytes.store(0, Ordering::Release);
                 // Support graceful-shutdown eviction after `close()` moved bytes into MemoryFileInfo.
                 let mut fb = FlushBuffer::new(usize::MAX);
                 if let Some(existing) = self.memory_file_info.buffer() {
@@ -2628,6 +2643,8 @@ impl TierWriter for MemoryTierWriter {
                     composite.consolidate();
                     self.memory_file_info.set_buffer(composite);
                 } else {
+                    self.buffered_bytes
+                        .store(reclaimed.readable_bytes(), Ordering::Release);
                     *slot = Some(reclaimed);
                 }
             }
@@ -2652,6 +2669,8 @@ impl TierWriter for MemoryTierWriter {
         if let Some(mut old) = slot.take() {
             old.clear();
         }
+        self.buffered_bytes
+            .store(input_buffer.readable_bytes(), Ordering::Release);
         *slot = Some(input_buffer);
     }
 
@@ -2934,9 +2953,8 @@ impl TierWriter for LocalTierWriter {
 
             let buf = slot.get_or_insert_with(|| self.flusher.take_buffer());
             buf.add_component(data);
-            if let Some(mm) = self.core.memory_manager() {
-                mm.increment_disk_buffer(num_bytes as i64);
-            }
+            self.core
+                .with_memory_manager(|mm| mm.increment_disk_buffer(num_bytes as i64));
         }
         self.core.meta_handler.after_write(num_bytes)?;
         self.core.num_pending_writes.fetch_sub(1, Ordering::AcqRel);
@@ -3547,9 +3565,8 @@ impl TierWriter for DfsTierWriter {
 
             let buf = slot.get_or_insert_with(|| self.flusher.take_buffer());
             buf.add_component(data);
-            if let Some(mm) = self.core.memory_manager() {
-                mm.increment_disk_buffer(num_bytes as i64);
-            }
+            self.core
+                .with_memory_manager(|mm| mm.increment_disk_buffer(num_bytes as i64));
         }
         self.core.meta_handler.after_write(num_bytes)?;
         self.core.num_pending_writes.fetch_sub(1, Ordering::AcqRel);
@@ -3972,9 +3989,8 @@ impl TierWriter for S3TierWriter {
 
             let buf = slot.get_or_insert_with(|| self.flusher.take_buffer());
             buf.add_component(data);
-            if let Some(mm) = self.core.memory_manager() {
-                mm.increment_disk_buffer(num_bytes as i64);
-            }
+            self.core
+                .with_memory_manager(|mm| mm.increment_disk_buffer(num_bytes as i64));
         }
         self.core.meta_handler.after_write(num_bytes)?;
         self.core.num_pending_writes.fetch_sub(1, Ordering::AcqRel);
@@ -4164,6 +4180,17 @@ impl TierWriterKind {
         match self {
             Self::S3(w) => Some(w),
             _ => None,
+        }
+    }
+
+    /// Returns the disk/DFS/S3 file length without cloning `Arc<DiskFileInfo>`, or `None` for memory tier.
+    #[inline]
+    pub fn disk_file_length(&self) -> Option<i64> {
+        match self {
+            Self::Memory(_) => None,
+            Self::Local(w) => Some(w.disk_file_info.file_length()),
+            Self::Dfs(w) => Some(w.disk_file_info.file_length()),
+            Self::S3(w) => Some(w.disk_file_info.file_length()),
         }
     }
 
@@ -4997,7 +5024,7 @@ pub struct PartitionDataWriter {
     user_congestion_control_context: Option<Arc<UserCongestionControlContext>>,
     is_memory_tier: AtomicBool,
     closed_flag: AtomicBool,
-    current_tier_writer: Mutex<Option<TierWriterKind>>,
+    current_tier_writer: RwLock<Option<TierWriterKind>>,
 }
 
 impl fmt::Debug for PartitionDataWriter {
@@ -5096,14 +5123,14 @@ impl PartitionDataWriter {
             user_congestion_control_context,
             is_memory_tier: AtomicBool::new(false),
             closed_flag: AtomicBool::new(false),
-            current_tier_writer: Mutex::new(None),
+            current_tier_writer: RwLock::new(None),
         });
 
         // Hold `current_tier_writer` across context binding and initial tier creation so that
         // any concurrent `destroy()`, `evict()`, or `flush()` triggered via `StorageManager` or
         // `DeviceMonitor` registration waits until `initial_tier` is installed instead of
         // observing `None`.
-        let mut current_tier_guard = writer.current_tier_writer.lock();
+        let mut current_tier_guard = writer.current_tier_writer.write();
         writer_context.set_partition_data_writer(&writer);
         writer_context.set_device_monitor(device_monitor);
 
@@ -5156,7 +5183,7 @@ impl PartitionDataWriter {
 
     /// Returns the active [`DiskFileInfo`], or `None` if currently backed by memory tier.
     pub fn get_disk_file_info(&self) -> Option<Arc<DiskFileInfo>> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         guard
             .as_ref()
             .and_then(|w| w.file_info().as_disk().cloned())
@@ -5164,7 +5191,7 @@ impl PartitionDataWriter {
 
     /// Returns the active [`MemoryFileInfo`], or `None` if backed by disk/DFS/S3.
     pub fn get_memory_file_info(&self) -> Option<Arc<MemoryFileInfo>> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         guard
             .as_ref()
             .and_then(|w| w.file_info().as_memory().cloned())
@@ -5173,7 +5200,7 @@ impl PartitionDataWriter {
     /// Returns the current [`WriterFileInfo`] (memory or disk/DFS).
     pub fn get_current_file_info(&self) -> Option<WriterFileInfo> {
         self.current_tier_writer
-            .lock()
+            .read()
             .as_ref()
             .map(TierWriter::file_info)
     }
@@ -5188,7 +5215,7 @@ impl PartitionDataWriter {
     /// Returns the active storage tier type.
     pub fn current_storage_type(&self) -> Option<StorageType> {
         self.current_tier_writer
-            .lock()
+            .read()
             .as_ref()
             .map(TierWriter::storage_type)
     }
@@ -5213,7 +5240,7 @@ impl PartitionDataWriter {
 
     /// Flushes currently buffered data to the underlying tier flusher.
     pub fn flush(&self) -> io::Result<()> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         if let Some(ref writer) = *guard {
             writer.flush(false, false)?;
         }
@@ -5234,7 +5261,7 @@ impl PartitionDataWriter {
         if !self.is_memory_tier.load(Ordering::Acquire) {
             return false;
         }
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         let Some(TierWriterKind::Memory(ref mem)) = *guard else {
             return false;
         };
@@ -5243,39 +5270,81 @@ impl PartitionDataWriter {
                 || !self.memory_file_storage_available())
     }
 
+    #[inline]
+    fn check_disk_split(
+        &self,
+        writer: &TierWriterKind,
+        is_primary: bool,
+        disk_full: bool,
+    ) -> StatusCode {
+        if !self.partition_split_enabled {
+            return StatusCode::NoSplit;
+        }
+        let Some(file_len) = writer.disk_file_length() else {
+            return StatusCode::NoSplit;
+        };
+        if disk_full && file_len > self.partition_split_minimum_size {
+            StatusCode::HardSplit
+        } else if is_primary && file_len > self.split_threshold {
+            if self.split_mode == PartitionSplitMode::Soft
+                && file_len < self.partition_split_maximum_size
+            {
+                StatusCode::SoftSplit
+            } else {
+                StatusCode::HardSplit
+            }
+        } else {
+            StatusCode::NoSplit
+        }
+    }
+
     /// Evaluates whether the partition should trigger `HARD_SPLIT`, `SOFT_SPLIT`, or `NO_SPLIT`,
     /// mirroring `PushDataHandler.checkDiskFullAndSplit`.
     pub fn check_split(&self, is_primary: bool, disk_full: bool) -> StatusCode {
-        if self.need_hard_split_for_memory_shuffle_storage() {
-            info!(
-                writer = %self.writer_string,
-                "Trigger HARD_SPLIT for memory shuffle file"
-            );
-            return StatusCode::HardSplit;
-        }
-        if let Some(disk_file_info) = self.get_disk_file_info() {
-            if self.partition_split_enabled {
-                let file_len = disk_file_info.file_length();
-                if disk_full && file_len > self.partition_split_minimum_size {
-                    return StatusCode::HardSplit;
-                } else if is_primary && file_len > self.split_threshold {
-                    if self.split_mode == PartitionSplitMode::Soft
-                        && file_len < self.partition_split_maximum_size
+        if self.is_memory_tier.load(Ordering::Acquire) {
+            let guard = self.current_tier_writer.read();
+            return match guard.as_ref() {
+                Some(TierWriterKind::Memory(mem)) => {
+                    if !self.storage_manager.local_or_dfs_storage_available()
+                        && (mem.file_length() > self.memory_file_storage_max_file_size
+                            || !self.memory_file_storage_available())
                     {
-                        return StatusCode::SoftSplit;
+                        info!(
+                            writer = %self.writer_string,
+                            "Trigger HARD_SPLIT for memory shuffle file"
+                        );
+                        StatusCode::HardSplit
                     } else {
-                        return StatusCode::HardSplit;
+                        StatusCode::NoSplit
                     }
                 }
-            }
+                Some(other) => self.check_disk_split(other, is_primary, disk_full),
+                None => StatusCode::NoSplit,
+            };
         }
-        StatusCode::NoSplit
+        if !self.partition_split_enabled || (!disk_full && !is_primary) {
+            return StatusCode::NoSplit;
+        }
+        let guard = self.current_tier_writer.read();
+        match guard.as_ref() {
+            Some(writer) => self.check_disk_split(writer, is_primary, disk_full),
+            None => StatusCode::NoSplit,
+        }
     }
 
     /// Writes `data` into the active tier writer, automatically evicting from memory to disk/DFS/S3
     /// first if `need_evict()` holds.
     pub fn write(&self, data: Bytes) -> io::Result<()> {
-        let mut guard = self.current_tier_writer.lock();
+        {
+            let guard = self.current_tier_writer.read();
+            let writer = guard
+                .as_ref()
+                .ok_or_else(|| io::Error::other("PartitionDataWriter has no active tier writer"))?;
+            if !writer.need_evict() {
+                return writer.write(data);
+            }
+        }
+        let mut guard = self.current_tier_writer.write();
         let need_evict = guard.as_ref().is_some_and(TierWriter::need_evict);
         if need_evict {
             self.evict_locked(&mut guard, false)?;
@@ -5288,7 +5357,7 @@ impl PartitionDataWriter {
 
     /// Returns the `RoaringBitmap` of map IDs written if `range_read_filter` is enabled.
     pub fn get_map_id_bitmap(&self) -> Option<RoaringBitmap> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         guard
             .as_ref()
             .and_then(|w| w.meta_handler().get_map_id_bitmap())
@@ -5299,7 +5368,7 @@ impl PartitionDataWriter {
     ///
     /// Mirrors `PartitionDataWriter.getStorageInfo()`.
     pub fn get_storage_info(&self) -> Option<StorageInfo> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         let writer = guard.as_ref()?;
         let file_info = writer.file_info();
         let mut storage_info = match &file_info {
@@ -5353,7 +5422,7 @@ impl PartitionDataWriter {
     ///
     /// When `check_close` is `true`, already-closed writers are skipped and `Ok(false)` is returned.
     pub fn evict(&self, check_close: bool) -> io::Result<bool> {
-        let mut guard = self.current_tier_writer.lock();
+        let mut guard = self.current_tier_writer.write();
         self.evict_locked(&mut guard, check_close)
     }
 
@@ -5396,7 +5465,7 @@ impl PartitionDataWriter {
     /// Destroys this writer, recording `err`, aborting in-progress S3/OSS multipart uploads,
     /// releasing buffers, and deleting local/DFS files.
     pub fn destroy(&self, err: io::Error) {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         self.closed_flag.store(true, Ordering::Release);
         if let Some(ref writer) = *guard {
             writer.destroy(err);
@@ -5406,7 +5475,7 @@ impl PartitionDataWriter {
     /// Commits and closes this writer, updating `WorkerSource::PARTITION_FILE_SIZE` histogram
     /// and returning the final file length in bytes.
     pub fn close(&self) -> io::Result<i64> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         let writer = guard
             .as_ref()
             .ok_or_else(|| io::Error::other("PartitionDataWriter has no active tier writer"))?;
@@ -5454,7 +5523,7 @@ impl PartitionDataWriter {
     /// Dispatches a map-partition protocol event (`PbPushDataHandShake`, `PbRegionStart`,
     /// `PbSegmentStart`, `PbRegionFinish`) to the active [`PartitionMetaHandler`].
     pub fn handle_events(&self, event: &PartitionEvent) -> io::Result<()> {
-        let guard = self.current_tier_writer.lock();
+        let guard = self.current_tier_writer.read();
         let writer = guard
             .as_ref()
             .ok_or_else(|| io::Error::other("PartitionDataWriter has no active tier writer"))?;
@@ -5523,7 +5592,7 @@ impl PartitionDataWriter {
     /// Returns the active [`PartitionMetaHandler`].
     pub fn get_meta_handler(&self) -> Option<Arc<dyn PartitionMetaHandler>> {
         self.current_tier_writer
-            .lock()
+            .read()
             .as_ref()
             .map(TierWriter::meta_handler)
     }
@@ -5531,7 +5600,7 @@ impl PartitionDataWriter {
     /// Returns the active [`Flusher`] (`None` when writing to `MEMORY`).
     pub fn get_flusher(&self) -> Option<Arc<dyn Flusher>> {
         self.current_tier_writer
-            .lock()
+            .read()
             .as_ref()
             .and_then(TierWriter::flusher)
     }
@@ -8910,7 +8979,7 @@ mod tests {
         assert!(disk_writer.is_closed());
         assert!(disk_writer.get_exception().is_some());
         {
-            let guard = disk_writer.current_tier_writer.lock();
+            let guard = disk_writer.current_tier_writer.read();
             let tier = guard.as_ref().expect("initial tier must be installed");
             assert!(
                 tier.is_closed(),
