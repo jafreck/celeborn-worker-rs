@@ -3564,13 +3564,14 @@ impl MessageDecoder {
 // MessageWithHeader & EncryptedMessageWithHeader (bounded streaming writers)
 // ---------------------------------------------------------------------------
 
-/// Encodes `[message_size: i32][msg_type: u8][body_size: i32][message_header]` into a single
-/// [`Bytes`] header buffer after validating frame size limits.
-fn encode_wire_header(
+/// Encodes `[message_size: i32][msg_type: u8][body_size: i32][message_header]` into `dst`,
+/// returning the written byte range after validating frame size limits.
+fn encode_wire_header_into(
     msg: &Message,
     body_size: u64,
     max_frame_size: usize,
-) -> Result<Bytes, ProtocolError> {
+    dst: &mut BytesMut,
+) -> Result<std::ops::Range<usize>, ProtocolError> {
     let msg_len = msg.encoded_length();
     let msg_len_i32 =
         i32::try_from(msg_len).map_err(|_| ProtocolError::MessageLengthOverflow(msg_len))?;
@@ -3580,20 +3581,100 @@ fn encode_wire_header(
     let frame_size = (msg_len as u64) + body_size;
     validate_frame_size(frame_size, max_frame_size)?;
 
-    let mut header = BytesMut::with_capacity(FRAME_HEADER_SIZE + msg_len);
+    let start = dst.len();
+    dst.reserve(FRAME_HEADER_SIZE + msg_len);
     FrameHeader {
         message_size: msg_len_i32,
         message_type: msg.msg_type(),
         body_size: body_size_i32,
     }
-    .encode(&mut header);
-    msg.encode(&mut header);
-    debug_assert_eq!(header.len(), FRAME_HEADER_SIZE + msg_len);
+    .encode(dst);
+    msg.encode(dst);
+    let end = dst.len();
+    debug_assert_eq!(end - start, FRAME_HEADER_SIZE + msg_len);
+    Ok(start..end)
+}
+
+/// Encodes `[message_size: i32][msg_type: u8][body_size: i32][message_header]` into a single
+/// [`Bytes`] header buffer after validating frame size limits.
+fn encode_wire_header(
+    msg: &Message,
+    body_size: u64,
+    max_frame_size: usize,
+) -> Result<Bytes, ProtocolError> {
+    let mut header = BytesMut::new();
+    encode_wire_header_into(msg, body_size, max_frame_size, &mut header)?;
     Ok(header.freeze())
 }
 
+/// Internal transport writer abstraction allowing zero-copy `sendfile(2)` on plaintext
+/// `tokio::net::tcp::OwnedWriteHalf` while falling back transparently to `AsyncWrite` for TLS
+/// and generic/in-memory streams.
+pub(crate) trait FileSendWriter: AsyncWrite + Unpin {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[inline]
+    fn as_tcp_write_half(&mut self) -> Option<&mut tokio::net::tcp::OwnedWriteHalf> {
+        None
+    }
+}
+
+impl FileSendWriter for tokio::net::tcp::OwnedWriteHalf {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[inline]
+    fn as_tcp_write_half(&mut self) -> Option<&mut tokio::net::tcp::OwnedWriteHalf> {
+        Some(self)
+    }
+}
+
+/// Wrapper implementing [`FileSendWriter`] for arbitrary `AsyncWrite + Unpin` writers (TLS,
+/// `tokio::io::duplex`, etc.) without exposing a raw TCP socket for `sendfile(2)`.
+pub(crate) struct GenericTransportWriter<W>(pub(crate) W);
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for GenericTransportWriter<W> {
+    #[inline]
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+}
+
+impl<W: AsyncWrite + Unpin> FileSendWriter for GenericTransportWriter<W> {}
+
 /// Wrapper combining a serialized frame header and an optional [`ManagedBuffer`] body for
-/// bounded streaming writes over plaintext TCP without `mmap` or `sendfile`.
+/// bounded streaming writes over plaintext TCP.
 ///
 /// Mirrors `org.apache.celeborn.common.network.protocol.MessageWithHeader`.
 #[derive(Debug)]
@@ -3672,6 +3753,44 @@ impl MessageWithHeader {
     #[inline]
     pub const fn body_length(&self) -> u64 {
         self.body_length
+    }
+
+    /// Streams the complete header and body asynchronously to `writer`, using zero-copy
+    /// `sendfile(2)` when writing a local file segment over a plaintext TCP socket.
+    pub(crate) async fn write_to_transport<W: FileSendWriter>(
+        &mut self,
+        writer: &mut W,
+    ) -> Result<u64, ProtocolError> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(ManagedBuffer::FileSegment(seg)) = self.body.as_ref() {
+            if self.total_bytes_transferred < self.count() {
+                if let Some(tcp_half) = writer.as_tcp_write_half() {
+                    let timer_key = self.source.as_ref().map(|src| {
+                        let key = next_transfer_timer_key();
+                        src.start_timer(FETCH_CHUNK_TRANSFER_TIME, &key);
+                        key
+                    });
+
+                    let header_rem = &self.header[self.header_offset..];
+                    let send_res = seg.sendfile_to_tcp(tcp_half, header_rem).await;
+
+                    if let (Some(src), Some(key)) = (self.source.as_ref(), timer_key.as_deref()) {
+                        src.stop_timer(FETCH_CHUNK_TRANSFER_TIME, key);
+                    }
+
+                    let (hdr_written, body_written) = send_res?;
+                    if let Some(src) = self.source.as_ref() {
+                        src.update_histogram(FETCH_CHUNK_TRANSFER_SIZE, body_written as i64);
+                    }
+                    self.header_offset += hdr_written;
+                    let total = hdr_written as u64 + body_written;
+                    self.total_bytes_transferred += total;
+                    return Ok(total);
+                }
+            }
+        }
+
+        self.write_to(writer).await
     }
 
     /// Streams the complete header and body asynchronously to `writer` using bounded buffers.
@@ -3882,14 +4001,7 @@ impl EncryptedMessageWithHeader {
             },
             Some(ManagedBuffer::FileSegment(seg)) => {
                 let effective_chunk = seg.stream_chunk_size().min(clamped_chunk);
-                let configured =
-                    crate::transport::buffers::FileSegmentManagedBuffer::with_chunk_size(
-                        seg.file(),
-                        seg.offset(),
-                        seg.length(),
-                        effective_chunk,
-                    );
-                EncryptedBodyState::FilePending(configured)
+                EncryptedBodyState::FilePending(seg.with_effective_chunk_size(effective_chunk))
             }
         };
 
@@ -4140,6 +4252,31 @@ impl MessageEncoder {
         let (mut frame, body_error) = self.encode_message_async_with_status(msg).await?;
         let written = frame.write_to(writer).await?;
         Ok((written, body_error))
+    }
+
+    /// Transport-aware counterpart to [`Self::write_message_with_body_status`] that uses
+    /// zero-copy `sendfile(2)` for local file segments over plaintext TCP sockets.
+    pub(crate) async fn write_message_to_transport<W: FileSendWriter>(
+        &self,
+        msg: Message,
+        writer: &mut W,
+    ) -> Result<(u64, Option<String>), ProtocolError> {
+        let (mut frame, body_error) = self.encode_message_async_with_status(msg).await?;
+        let written = frame.write_to_transport(writer).await?;
+        Ok((written, body_error))
+    }
+
+    /// Appends the wire header for an in-memory/header-only `msg` into `dst`, returning the
+    /// encoded byte range so callers can gather multiple frames into a single `write_vectored`
+    /// (`writev(2)`) syscall without per-frame heap allocations.
+    #[inline]
+    pub(crate) fn encode_wire_header_into(
+        &self,
+        msg: &Message,
+        body_size: u64,
+        dst: &mut BytesMut,
+    ) -> Result<std::ops::Range<usize>, ProtocolError> {
+        encode_wire_header_into(msg, body_size, self.max_frame_size, dst)
     }
 
     async fn encode_message_async_with_status(

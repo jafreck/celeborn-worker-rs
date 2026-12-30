@@ -1,5 +1,6 @@
 //! Bounded `ManagedBuffer` implementations for zero-copy transport payloads,
-//! bounded async file range streaming without `mmap`/`sendfile`, `LimitedInputStream`,
+//! bounded async file range streaming (with safe `sendfile(2)` on plaintext macOS/Linux TCP and
+//! cached-FD `pread(2)` for TLS/generic streams), `LimitedInputStream`,
 //! and `ChunkBuffers` (`FileChunkBuffers`, `MemoryChunkBuffers`).
 //!
 //! Mirrors:
@@ -14,9 +15,11 @@
 
 use std::fmt;
 use std::fs::File as StdFile;
+use std::future::Future;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::common::error::CelebornError;
@@ -24,8 +27,9 @@ use crate::common::transport_conf::{TransportConf, DEFAULT_MAX_FRAME_SIZE};
 use crate::proto::file_meta::{
     CompositeBuffer, DiskFileInfo, FileInfo, FileMetaError, MemoryFileInfo, ReduceFileMeta,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::Stream;
+use once_cell::sync::OnceCell;
 use thiserror::Error;
 use tokio::fs::File as AsyncFile;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf, Take};
@@ -846,18 +850,93 @@ impl FileSegmentConfig {
     }
 }
 
+#[derive(Debug)]
+struct SharedFileHandle {
+    path: PathBuf,
+    file: OnceCell<Arc<StdFile>>,
+}
+
+impl SharedFileHandle {
+    fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            file: OnceCell::new(),
+        })
+    }
+
+    #[inline]
+    fn get(&self) -> Option<Arc<StdFile>> {
+        self.file.get().map(Arc::clone)
+    }
+
+    fn get_or_open(&self) -> io::Result<Arc<StdFile>> {
+        self.file
+            .get_or_try_init(|| StdFile::open(&self.path).map(Arc::new))
+            .map(Arc::clone)
+    }
+}
+
+#[cfg(unix)]
+fn read_exact_at_file(file: &StdFile, mut offset: u64, mut dst: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut filled = 0usize;
+    while !dst.is_empty() {
+        match file.read_at(dst, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                offset += n as u64;
+                dst = &mut dst[n..];
+            }
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_file(file: &StdFile, offset: u64, mut dst: &mut [u8]) -> io::Result<usize> {
+    let mut handle = file.try_clone()?;
+    handle.seek(SeekFrom::Start(offset))?;
+    let mut filled = 0usize;
+    while !dst.is_empty() {
+        match handle.read(dst) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                dst = &mut dst[n..];
+            }
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
 /// A `ManagedBuffer` backed by a byte range `[offset, offset + length)` of a local file.
 ///
-/// Mirrors `org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer` while strictly
-/// avoiding `mmap`, `sendfile`, and `unsafe` code: network transfers stream bounded chunks
-/// asynchronously over both plaintext TCP and TLS transports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Mirrors `org.apache.celeborn.common.network.buffer.FileSegmentManagedBuffer` under
+/// `unsafe_code = "forbid"`: plaintext TCP on macOS/Linux transfers via safe `sendfile(2)` while
+/// TLS and generic streams stream bounded chunks asynchronously using a cached FD and `pread(2)`.
+#[derive(Debug, Clone)]
 pub struct FileSegmentManagedBuffer {
-    file: PathBuf,
+    shared_file: Arc<SharedFileHandle>,
     offset: u64,
     length: u64,
     config: FileSegmentConfig,
 }
+
+impl PartialEq for FileSegmentManagedBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.shared_file.path == other.shared_file.path
+            && self.offset == other.offset
+            && self.length == other.length
+            && self.config == other.config
+    }
+}
+
+impl Eq for FileSegmentManagedBuffer {}
 
 impl FileSegmentManagedBuffer {
     /// Creates a `FileSegmentManagedBuffer` configured from `conf`.
@@ -878,7 +957,21 @@ impl FileSegmentManagedBuffer {
         config: FileSegmentConfig,
     ) -> Self {
         Self {
-            file: file.into(),
+            shared_file: SharedFileHandle::new(file.into()),
+            offset,
+            length,
+            config,
+        }
+    }
+
+    fn with_shared_file(
+        shared_file: Arc<SharedFileHandle>,
+        offset: u64,
+        length: u64,
+        config: FileSegmentConfig,
+    ) -> Self {
+        Self {
+            shared_file,
             offset,
             length,
             config,
@@ -900,10 +993,24 @@ impl FileSegmentManagedBuffer {
         )
     }
 
+    /// Clones this segment handle with an overridden streaming chunk size while preserving the
+    /// shared cached file descriptor.
+    pub(crate) fn with_effective_chunk_size(&self, chunk_size: usize) -> Self {
+        let mut config = self.config;
+        config.stream_chunk_size =
+            chunk_size.clamp(MIN_FILE_STREAM_CHUNK_SIZE, MAX_FILE_STREAM_CHUNK_SIZE);
+        Self {
+            shared_file: Arc::clone(&self.shared_file),
+            offset: self.offset,
+            length: self.length,
+            config,
+        }
+    }
+
     /// Returns the path to the backing file (`getFile()`).
     #[inline]
     pub fn file(&self) -> &Path {
-        &self.file
+        &self.shared_file.path
     }
 
     /// Returns the starting byte offset within the file (`getOffset()`).
@@ -948,14 +1055,40 @@ impl FileSegmentManagedBuffer {
         self.config.max_in_memory_bytes
     }
 
+    fn open_cached_file(&self) -> io::Result<Arc<StdFile>> {
+        self.shared_file
+            .get_or_open()
+            .map_err(|err| self.contextual_io_error(err, None))
+    }
+
+    async fn open_cached_file_async(&self) -> io::Result<Arc<StdFile>> {
+        if let Some(file) = self.shared_file.get() {
+            return Ok(file);
+        }
+        let shared = Arc::clone(&self.shared_file);
+        let res = tokio::task::spawn_blocking(move || shared.get_or_open())
+            .await
+            .map_err(|err| io::Error::other(format!("file open task failed: {err}")))?;
+        res.map_err(|err| self.contextual_io_error(err, None))
+    }
+
     /// Validates that the backing file exists and contains `[offset, offset + length)`.
+    ///
+    /// Uses the cached file descriptor if already open, otherwise queries `metadata()` without
+    /// opening a file descriptor (preserving `lazy_file_descriptor = true`).
     ///
     /// Returns the actual file size on success.
     pub fn validate(&self) -> io::Result<u64> {
         let end = self.checked_end()?;
-        let meta =
-            std::fs::metadata(&self.file).map_err(|err| self.contextual_io_error(err, None))?;
-        let actual_len = meta.len();
+        let actual_len = if let Some(file) = self.shared_file.get() {
+            file.metadata()
+                .map_err(|err| self.contextual_io_error(err, None))?
+                .len()
+        } else {
+            std::fs::metadata(self.file())
+                .map_err(|err| self.contextual_io_error(err, None))?
+                .len()
+        };
         if end > actual_len {
             return Err(self.eof_error(actual_len, end - actual_len));
         }
@@ -965,10 +1098,16 @@ impl FileSegmentManagedBuffer {
     /// Async counterpart to [`Self::validate`].
     pub async fn validate_async(&self) -> io::Result<u64> {
         let end = self.checked_end()?;
-        let meta = tokio::fs::metadata(&self.file)
-            .await
-            .map_err(|err| self.contextual_io_error(err, None))?;
-        let actual_len = meta.len();
+        let actual_len = if let Some(file) = self.shared_file.get() {
+            file.metadata()
+                .map_err(|err| self.contextual_io_error(err, None))?
+                .len()
+        } else {
+            tokio::fs::metadata(self.file())
+                .await
+                .map_err(|err| self.contextual_io_error(err, None))?
+                .len()
+        };
         if end > actual_len {
             return Err(self.eof_error(actual_len, end - actual_len));
         }
@@ -981,10 +1120,9 @@ impl FileSegmentManagedBuffer {
     /// Mirrors `FileSegmentManagedBuffer.nioByteBuffer()` safely without memory mapping.
     pub fn read_bytes(&self) -> io::Result<Bytes> {
         let len_usize = self.checked_in_memory_len()?;
-        let mut file =
-            StdFile::open(&self.file).map_err(|err| self.contextual_io_error(err, None))?;
-        let actual_len = file.metadata().ok().map(|m| m.len());
         let end = self.checked_end()?;
+        let file = self.open_cached_file()?;
+        let actual_len = file.metadata().ok().map(|m| m.len());
         if let Some(file_len) = actual_len {
             if end > file_len {
                 return Err(self.eof_error(file_len, end - file_len));
@@ -994,24 +1132,14 @@ impl FileSegmentManagedBuffer {
             return Ok(Bytes::new());
         }
 
-        file.seek(SeekFrom::Start(self.offset))
-            .map_err(|err| self.contextual_io_error(err, actual_len))?;
-
         let mut buf = vec![0u8; len_usize];
-        let mut filled = 0usize;
-        while filled < len_usize {
-            match file.read(&mut buf[filled..]) {
-                Ok(0) => {
-                    let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
-                    return Err(self.unexpected_eof_error(cur_len, (len_usize - filled) as u64));
-                }
-                Ok(n) => filled += n,
-                Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
-                    return Err(self.contextual_io_error(err, cur_len));
-                }
-            }
+        let filled = read_exact_at_file(&file, self.offset, &mut buf).map_err(|err| {
+            let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
+            self.contextual_io_error(err, cur_len)
+        })?;
+        if filled < len_usize {
+            let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
+            return Err(self.unexpected_eof_error(cur_len, (len_usize - filled) as u64));
         }
         Ok(Bytes::from(buf))
     }
@@ -1020,11 +1148,9 @@ impl FileSegmentManagedBuffer {
     /// without `mmap`, enforcing `max_in_memory_bytes`.
     pub async fn read_bytes_async(&self) -> io::Result<Bytes> {
         let len_usize = self.checked_in_memory_len()?;
-        let mut file = AsyncFile::open(&self.file)
-            .await
-            .map_err(|err| self.contextual_io_error(err, None))?;
-        let actual_len = file.metadata().await.ok().map(|m| m.len());
         let end = self.checked_end()?;
+        let file = self.open_cached_file_async().await?;
+        let actual_len = file.metadata().ok().map(|m| m.len());
         if let Some(file_len) = actual_len {
             if end > file_len {
                 return Err(self.eof_error(file_len, end - file_len));
@@ -1034,33 +1160,28 @@ impl FileSegmentManagedBuffer {
             return Ok(Bytes::new());
         }
 
-        file.seek(SeekFrom::Start(self.offset))
-            .await
-            .map_err(|err| self.contextual_io_error(err, actual_len))?;
-
-        let mut buf = vec![0u8; len_usize];
-        let mut filled = 0usize;
-        while filled < len_usize {
-            match file.read(&mut buf[filled..]).await {
-                Ok(0) => {
-                    let cur_len = file.metadata().await.ok().map(|m| m.len()).or(actual_len);
-                    return Err(self.unexpected_eof_error(cur_len, (len_usize - filled) as u64));
-                }
-                Ok(n) => filled += n,
-                Err(err) => {
-                    let cur_len = file.metadata().await.ok().map(|m| m.len()).or(actual_len);
-                    return Err(self.contextual_io_error(err, cur_len));
-                }
+        let seg = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; len_usize];
+            let filled = read_exact_at_file(&file, seg.offset, &mut buf).map_err(|err| {
+                let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
+                seg.contextual_io_error(err, cur_len)
+            })?;
+            if filled < len_usize {
+                let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
+                return Err(seg.unexpected_eof_error(cur_len, (len_usize - filled) as u64));
             }
-        }
-        Ok(Bytes::from(buf))
+            Ok(Bytes::from(buf))
+        })
+        .await
+        .map_err(|err| io::Error::other(format!("file segment read task failed: {err}")))?
     }
 
     /// Opens a synchronous [`LimitedInputStream`] positioned at `offset` and capped at `length`
     /// bytes, matching `FileSegmentManagedBuffer.createInputStream()`.
     pub fn create_input_stream(&self) -> io::Result<LimitedInputStream<StdFile>> {
         let mut file =
-            StdFile::open(&self.file).map_err(|err| self.contextual_io_error(err, None))?;
+            StdFile::open(self.file()).map_err(|err| self.contextual_io_error(err, None))?;
         let actual_len = file.metadata().ok().map(|m| m.len());
         if let Some(file_len) = actual_len {
             if self.offset > file_len {
@@ -1074,7 +1195,7 @@ impl FileSegmentManagedBuffer {
 
     /// Opens an async [`AsyncLimitedReader`] positioned at `offset` and capped at `length` bytes.
     pub async fn open_async_reader(&self) -> io::Result<AsyncLimitedReader<AsyncFile>> {
-        let mut file = AsyncFile::open(&self.file)
+        let mut file = AsyncFile::open(self.file())
             .await
             .map_err(|err| self.contextual_io_error(err, None))?;
         let actual_len = file.metadata().await.ok().map(|m| m.len());
@@ -1090,45 +1211,38 @@ impl FileSegmentManagedBuffer {
     }
 
     /// Opens a bounded async [`FileSegmentStream`] yielding [`Bytes`] chunks of at most
-    /// [`Self::stream_chunk_size`] bytes covering `[offset, offset + length)`.
+    /// [`Self::stream_chunk_size`] bytes covering `[offset, offset + length)` via the shared
+    /// cached file descriptor and positional `pread(2)`.
     pub async fn open_stream(&self) -> io::Result<FileSegmentStream> {
         let end = self.checked_end()?;
-        let mut file = AsyncFile::open(&self.file)
-            .await
-            .map_err(|err| self.contextual_io_error(err, None))?;
-        let actual_len = file.metadata().await.ok().map(|m| m.len());
+        let file = self.open_cached_file_async().await?;
+        let actual_len = file.metadata().ok().map(|m| m.len());
         if let Some(file_len) = actual_len {
             if end > file_len {
                 return Err(self.eof_error(file_len, end - file_len));
             }
         }
-        if self.length > 0 {
-            file.seek(SeekFrom::Start(self.offset))
-                .await
-                .map_err(|err| self.contextual_io_error(err, actual_len))?;
-        }
         Ok(FileSegmentStream {
             file,
-            path: self.file.clone(),
+            path: self.file().to_path_buf(),
             offset: self.offset,
+            cur_offset: self.offset,
             total_length: self.length,
             remaining: self.length,
             chunk_size: self.config.stream_chunk_size,
-            buf: BytesMut::new(),
+            in_flight: None,
         })
     }
 
-    /// Streams the file segment `[offset, offset + length)` directly to `writer` using a single
-    /// reusable buffer capped at `min(stream_chunk_size, length)` bytes.
+    /// Streams the file segment `[offset, offset + length)` directly to `writer` using the cached
+    /// file descriptor and positional `pread(2)` in bounded chunks of `stream_chunk_size`.
     ///
     /// Validates that the file has at least `offset + length` bytes before writing to `writer`,
     /// avoiding partial frame corruption on truncated or missing files.
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> io::Result<u64> {
         let end = self.checked_end()?;
-        let mut file = AsyncFile::open(&self.file)
-            .await
-            .map_err(|err| self.contextual_io_error(err, None))?;
-        let actual_len = file.metadata().await.ok().map(|m| m.len());
+        let file = self.open_cached_file_async().await?;
+        let actual_len = file.metadata().ok().map(|m| m.len());
         if let Some(file_len) = actual_len {
             if end > file_len {
                 return Err(self.eof_error(file_len, end - file_len));
@@ -1138,34 +1252,203 @@ impl FileSegmentManagedBuffer {
             return Ok(0);
         }
 
-        file.seek(SeekFrom::Start(self.offset))
-            .await
-            .map_err(|err| self.contextual_io_error(err, actual_len))?;
-
         let buf_len = usize::try_from(self.length)
             .unwrap_or(self.config.stream_chunk_size)
             .min(self.config.stream_chunk_size);
         let mut scratch = vec![0u8; buf_len];
+        let mut cur_offset = self.offset;
         let mut remaining = self.length;
         let mut total_written = 0u64;
 
         while remaining > 0 {
             let to_read = usize::try_from(remaining).unwrap_or(buf_len).min(buf_len);
-            let n = file
-                .read(&mut scratch[..to_read])
-                .await
-                .map_err(|err| self.contextual_io_error(err, actual_len))?;
-            if n == 0 {
-                let cur_len = file.metadata().await.ok().map(|m| m.len()).or(actual_len);
-                return Err(self.unexpected_eof_error(cur_len, remaining));
-            }
-            writer.write_all(&scratch[..n]).await?;
-            let n_u64 = n as u64;
+            let file_ref = Arc::clone(&file);
+            let seg = self.clone();
+            let (returned_buf, filled) = tokio::task::spawn_blocking(move || {
+                let filled = read_exact_at_file(&file_ref, cur_offset, &mut scratch[..to_read])
+                    .map_err(|err| {
+                        let cur_len = file_ref.metadata().ok().map(|m| m.len()).or(actual_len);
+                        seg.contextual_io_error(err, cur_len)
+                    })?;
+                if filled < to_read {
+                    let cur_len = file_ref.metadata().ok().map(|m| m.len()).or(actual_len);
+                    return Err(seg.unexpected_eof_error(cur_len, remaining - filled as u64));
+                }
+                Ok::<_, io::Error>((scratch, filled))
+            })
+            .await
+            .map_err(|err| io::Error::other(format!("file segment reader task failed: {err}")))??;
+
+            scratch = returned_buf;
+            writer.write_all(&scratch[..filled]).await?;
+            let n_u64 = filled as u64;
+            cur_offset += n_u64;
             remaining -= n_u64;
             total_written += n_u64;
         }
 
         Ok(total_written)
+    }
+
+    /// Zero-copy transfers an optional wire `header` slice followed by `[offset, offset + length)`
+    /// directly into a plaintext Tokio [`tokio::net::tcp::OwnedWriteHalf`] via `sendfile(2)`,
+    /// avoiding user-space copies while keeping `unsafe_code = "forbid"` in this crate.
+    ///
+    /// Returns `(header_bytes_written, body_bytes_written)`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn sendfile_to_tcp(
+        &self,
+        writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        header: &[u8],
+    ) -> io::Result<(usize, u64)> {
+        use tokio::io::Interest;
+
+        let end = self.checked_end()?;
+        let file = self.open_cached_file_async().await?;
+        let actual_len = file.metadata().ok().map(|m| m.len());
+        if let Some(file_len) = actual_len {
+            if end > file_len {
+                return Err(self.eof_error(file_len, end - file_len));
+            }
+        }
+        if self.length == 0 {
+            if !header.is_empty() {
+                writer.write_all(header).await?;
+            }
+            return Ok((header.len(), 0));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let tcp = writer.as_ref();
+            let mut header_pos = 0usize;
+            let mut cur_offset = self.offset;
+            let mut remaining = self.length;
+            let mut total_body_written = 0u64;
+
+            while remaining > 0 {
+                let hdr_slice = &header[header_pos..];
+                let target_total = (hdr_slice.len() as u64)
+                    .saturating_add(remaining)
+                    .min(i64::MAX as u64) as i64;
+                let file_off = i64::try_from(cur_offset).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("File offset exceeds off_t in {self}"),
+                    )
+                })?;
+
+                let step = tcp.try_io(Interest::WRITABLE, || {
+                    let hdr_arr = [hdr_slice];
+                    let hdr_opt = (!hdr_slice.is_empty()).then_some(hdr_arr.as_slice());
+                    let (res, sent) = nix::sys::sendfile::sendfile(
+                        &*file,
+                        tcp,
+                        file_off,
+                        Some(target_total),
+                        hdr_opt,
+                        None,
+                    );
+                    if sent > 0 {
+                        match res {
+                            Ok(())
+                            | Err(nix::errno::Errno::EAGAIN)
+                            | Err(nix::errno::Errno::EINTR) => Ok((sent as u64, false)),
+                            Err(err) => Err(io::Error::from(err)),
+                        }
+                    } else {
+                        match res {
+                            Ok(()) => Ok((0, true)),
+                            Err(nix::errno::Errno::EAGAIN) => {
+                                Err(io::Error::from(io::ErrorKind::WouldBlock))
+                            }
+                            Err(nix::errno::Errno::EINTR) => Ok((0, false)),
+                            Err(err) => Err(io::Error::from(err)),
+                        }
+                    }
+                });
+
+                match step {
+                    Ok((0, true)) => {
+                        let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
+                        return Err(self.unexpected_eof_error(cur_len, remaining));
+                    }
+                    Ok((0, false)) => continue,
+                    Ok((sent, _)) => {
+                        let hdr_rem = header.len() - header_pos;
+                        let hdr_sent = (sent as usize).min(hdr_rem);
+                        header_pos += hdr_sent;
+                        let body_sent = sent - hdr_sent as u64;
+                        cur_offset += body_sent;
+                        remaining -= body_sent;
+                        total_body_written += body_sent;
+                    }
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        tcp.writable().await?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Ok((header_pos, total_body_written))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if !header.is_empty() {
+                writer.write_all(header).await?;
+            }
+            let tcp = writer.as_ref();
+            let mut cur_offset = i64::try_from(self.offset).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("File offset exceeds off64_t in {self}"),
+                )
+            })?;
+            let mut remaining = self.length;
+            let mut total_body_written = 0u64;
+            const LINUX_SENDFILE_MAX_STEP: usize = 0x7fff_f000;
+
+            while remaining > 0 {
+                let to_send = usize::try_from(remaining)
+                    .unwrap_or(LINUX_SENDFILE_MAX_STEP)
+                    .min(LINUX_SENDFILE_MAX_STEP);
+                let step = tcp.try_io(Interest::WRITABLE, || {
+                    let mut off = cur_offset;
+                    match nix::sys::sendfile::sendfile64(tcp, &*file, Some(&mut off), to_send) {
+                        Ok(n) => Ok((n, off)),
+                        Err(nix::errno::Errno::EAGAIN) => {
+                            Err(io::Error::from(io::ErrorKind::WouldBlock))
+                        }
+                        Err(nix::errno::Errno::EINTR) => Ok((0, cur_offset)),
+                        Err(err) => Err(io::Error::from(err)),
+                    }
+                });
+
+                match step {
+                    Ok((0, off)) if off == cur_offset => {
+                        // Distinguish EINTR (which doesn't advance and retries) vs true EOF:
+                        // check current file length before failing.
+                        let cur_len = file.metadata().ok().map(|m| m.len()).or(actual_len);
+                        if cur_len.is_some_and(|len| (cur_offset as u64) >= len) {
+                            return Err(self.unexpected_eof_error(cur_len, remaining));
+                        }
+                    }
+                    Ok((n, off)) => {
+                        cur_offset = off;
+                        let n_u64 = n as u64;
+                        remaining -= n_u64;
+                        total_body_written += n_u64;
+                    }
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        tcp.writable().await?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Ok((header.len(), total_body_written))
+        }
     }
 
     /// Returns a clone of this file segment descriptor (mirrors `retain()`).
@@ -1241,23 +1524,25 @@ impl fmt::Display for FileSegmentManagedBuffer {
         write!(
             f,
             "FileSegmentManagedBuffer[file={},offset={},length={}]",
-            self.file.display(),
+            self.shared_file.path.display(),
             self.offset,
             self.length
         )
     }
 }
 
-/// Bounded asynchronous [`Stream`] yielding [`Bytes`] chunks from a [`FileSegmentManagedBuffer`].
+/// Bounded asynchronous [`Stream`] yielding [`Bytes`] chunks from a [`FileSegmentManagedBuffer`]
+/// using a shared cached file descriptor and positional `pread(2)`.
 #[derive(Debug)]
 pub struct FileSegmentStream {
-    file: AsyncFile,
+    file: Arc<StdFile>,
     path: PathBuf,
     offset: u64,
+    cur_offset: u64,
     total_length: u64,
     remaining: u64,
     chunk_size: usize,
-    buf: BytesMut,
+    in_flight: Option<tokio::task::JoinHandle<io::Result<Bytes>>>,
 }
 
 impl FileSegmentStream {
@@ -1267,32 +1552,58 @@ impl FileSegmentStream {
         self.remaining
     }
 
+    fn spawn_read_chunk(&self, to_read: usize) -> tokio::task::JoinHandle<io::Result<Bytes>> {
+        let file = Arc::clone(&self.file);
+        let cur_offset = self.cur_offset;
+        let path = self.path.clone();
+        let offset = self.offset;
+        let total_length = self.total_length;
+        let remaining = self.remaining;
+        tokio::task::spawn_blocking(move || {
+            let mut chunk = vec![0u8; to_read];
+            let filled = read_exact_at_file(&file, cur_offset, &mut chunk)?;
+            if filled < to_read {
+                let rem = remaining - filled as u64;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "Error in reading FileSegmentManagedBuffer[file={},offset={},length={}]: reached EOF with {rem} bytes remaining",
+                        path.display(),
+                        offset,
+                        total_length
+                    ),
+                ));
+            }
+            chunk.truncate(filled);
+            Ok(Bytes::from(chunk))
+        })
+    }
+
     /// Reads the next bounded [`Bytes`] chunk, or `Ok(None)` when the segment is exhausted.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
+        if let Some(handle) = self.in_flight.take() {
+            let chunk = handle.await.map_err(|err| {
+                io::Error::other(format!("file segment stream task failed: {err}"))
+            })??;
+            let n = chunk.len() as u64;
+            self.cur_offset += n;
+            self.remaining = self.remaining.saturating_sub(n);
+            return Ok(Some(chunk));
+        }
         if self.remaining == 0 {
             return Ok(None);
         }
         let to_read = usize::try_from(self.remaining)
             .unwrap_or(self.chunk_size)
             .min(self.chunk_size);
-        let mut chunk = vec![0u8; to_read];
-        let n = self.file.read(&mut chunk).await?;
-        if n == 0 {
-            let rem = self.remaining;
-            self.remaining = 0;
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "Error in reading FileSegmentManagedBuffer[file={},offset={},length={}]: reached EOF with {rem} bytes remaining",
-                    self.path.display(),
-                    self.offset,
-                    self.total_length
-                ),
-            ));
-        }
-        chunk.truncate(n);
-        self.remaining -= n as u64;
-        Ok(Some(Bytes::from(chunk)))
+        let chunk = self
+            .spawn_read_chunk(to_read)
+            .await
+            .map_err(|err| io::Error::other(format!("file segment stream task failed: {err}")))??;
+        let n = chunk.len() as u64;
+        self.cur_offset += n;
+        self.remaining = self.remaining.saturating_sub(n);
+        Ok(Some(chunk))
     }
 }
 
@@ -1301,45 +1612,39 @@ impl Stream for FileSegmentStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        if this.remaining == 0 {
-            return Poll::Ready(None);
-        }
-
-        let to_read = usize::try_from(this.remaining)
-            .unwrap_or(this.chunk_size)
-            .min(this.chunk_size);
-        if this.buf.len() < to_read {
-            this.buf.resize(to_read, 0);
-        }
-
-        let mut read_buf = ReadBuf::new(&mut this.buf[..to_read]);
-        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => {
-                this.remaining = 0;
-                this.buf.clear();
-                Poll::Ready(Some(Err(err)))
+        if this.in_flight.is_none() {
+            if this.remaining == 0 {
+                return Poll::Ready(None);
             }
-            Poll::Ready(Ok(())) => {
-                let n = read_buf.filled().len();
-                if n == 0 {
-                    let rem = this.remaining;
-                    this.remaining = 0;
-                    this.buf.clear();
-                    return Poll::Ready(Some(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "Error in reading FileSegmentManagedBuffer[file={},offset={},length={}]: reached EOF with {rem} bytes remaining",
-                            this.path.display(),
-                            this.offset,
-                            this.total_length
-                        ),
-                    ))));
+            let to_read = usize::try_from(this.remaining)
+                .unwrap_or(this.chunk_size)
+                .min(this.chunk_size);
+            this.in_flight = Some(this.spawn_read_chunk(to_read));
+        }
+
+        let handle = this.in_flight.as_mut().expect("in_flight initialized");
+        match Pin::new(handle).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(join_res) => {
+                this.in_flight = None;
+                match join_res {
+                    Ok(Ok(chunk)) => {
+                        let n = chunk.len() as u64;
+                        this.cur_offset += n;
+                        this.remaining = this.remaining.saturating_sub(n);
+                        Poll::Ready(Some(Ok(chunk)))
+                    }
+                    Ok(Err(err)) => {
+                        this.remaining = 0;
+                        Poll::Ready(Some(Err(err)))
+                    }
+                    Err(err) => {
+                        this.remaining = 0;
+                        Poll::Ready(Some(Err(io::Error::other(format!(
+                            "file segment stream task failed: {err}"
+                        )))))
+                    }
                 }
-                this.remaining -= n as u64;
-                let out = this.buf.split_to(n).freeze();
-                this.buf.clear();
-                Poll::Ready(Some(Ok(out)))
             }
         }
     }
@@ -1753,12 +2058,22 @@ impl ChunkOffsets {
 /// Disk-backed chunk view producing [`FileSegmentManagedBuffer`] instances per chunk slice.
 ///
 /// Mirrors `org.apache.celeborn.common.network.buffer.FileChunkBuffers`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct FileChunkBuffers {
     offsets: ChunkOffsets,
-    file: PathBuf,
+    shared_file: Arc<SharedFileHandle>,
     config: FileSegmentConfig,
 }
+
+impl PartialEq for FileChunkBuffers {
+    fn eq(&self, other: &Self) -> bool {
+        self.offsets == other.offsets
+            && self.shared_file.path == other.shared_file.path
+            && self.config == other.config
+    }
+}
+
+impl Eq for FileChunkBuffers {}
 
 impl FileChunkBuffers {
     /// Creates `FileChunkBuffers` from a [`DiskFileInfo`] and [`TransportConf`].
@@ -1793,9 +2108,13 @@ impl FileChunkBuffers {
         file: impl Into<PathBuf>,
         config: FileSegmentConfig,
     ) -> Self {
+        let shared_file = SharedFileHandle::new(file.into());
+        if !config.lazy_file_descriptor {
+            let _ = shared_file.get_or_open();
+        }
         Self {
             offsets: ChunkOffsets::from_reduce_file_meta(reduce_file_meta),
-            file: file.into(),
+            shared_file,
             config,
         }
     }
@@ -1803,7 +2122,7 @@ impl FileChunkBuffers {
     /// Returns the backing local file path.
     #[inline]
     pub fn file(&self) -> &Path {
-        &self.file
+        &self.shared_file.path
     }
 
     /// Returns the number of readable chunks.
@@ -1838,8 +2157,8 @@ impl FileChunkBuffers {
         len: i32,
     ) -> Result<FileSegmentManagedBuffer, BufferError> {
         let (abs_offset, slice_len) = self.get_chunk_offset_length(chunk_index, offset, len)?;
-        Ok(FileSegmentManagedBuffer::with_config(
-            self.file.clone(),
+        Ok(FileSegmentManagedBuffer::with_shared_file(
+            Arc::clone(&self.shared_file),
             abs_offset,
             slice_len,
             self.config,
