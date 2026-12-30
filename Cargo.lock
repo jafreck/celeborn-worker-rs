@@ -251,229 +251,60 @@ dependencies = [
 ]
 
 [[package]]
-name = "celeborn-common"
+name = "celeborn-worker-rs"
 version = "0.7.0"
 dependencies = [
- "byteorder",
- "bytes",
- "celeborn-proto",
- "chrono",
- "dashmap",
- "dns-lookup",
- "once_cell",
- "parking_lot",
- "regex",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
- "whoami",
-]
-
-[[package]]
-name = "celeborn-fetch"
-version = "0.7.0"
-dependencies = [
- "byteorder",
- "bytes",
- "celeborn-common",
- "celeborn-metrics",
- "celeborn-proto",
- "celeborn-storage",
- "celeborn-transport",
- "dashmap",
- "futures",
- "parking_lot",
- "prost 0.13.5",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "celeborn-http"
-version = "0.7.0"
-dependencies = [
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
- "celeborn-common",
- "celeborn-metrics",
- "celeborn-proto",
- "http",
- "hyper",
- "hyper-util",
- "p12-keystore",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "celeborn-metrics"
-version = "0.7.0"
-dependencies = [
- "celeborn-common",
- "celeborn-proto",
- "chrono",
- "dashmap",
- "indexmap",
- "once_cell",
- "parking_lot",
- "rand 0.9.5",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "celeborn-proto"
-version = "0.7.0"
-dependencies = [
- "bytes",
- "prost 0.13.5",
- "prost-build",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "celeborn-rpc"
-version = "0.7.0"
-dependencies = [
  "byteorder",
  "bytes",
- "celeborn-common",
- "celeborn-metrics",
- "celeborn-proto",
- "celeborn-transport",
- "dashmap",
- "futures",
- "parking_lot",
- "prost 0.13.5",
- "rand 0.9.5",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "celeborn-storage"
-version = "0.7.0"
-dependencies = [
- "byteorder",
- "bytes",
- "celeborn-common",
- "celeborn-metrics",
- "celeborn-proto",
  "chrono",
  "crc",
  "dashmap",
+ "dns-lookup",
  "futures",
  "hdfs-native",
  "hex",
  "hmac",
+ "http",
+ "hyper",
+ "hyper-util",
+ "indexmap",
+ "md-5",
+ "once_cell",
+ "p12-keystore",
  "parking_lot",
  "percent-encoding",
  "prost 0.13.5",
+ "prost-build",
  "quick-xml",
  "rand 0.9.5",
  "redb",
+ "regex",
  "reqwest",
  "roaring",
  "roxmltree",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "celeborn-transport"
-version = "0.7.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.22.1",
- "byteorder",
- "bytes",
- "celeborn-common",
- "celeborn-metrics",
- "celeborn-proto",
- "dashmap",
- "futures",
- "hex",
- "md-5",
- "p12-keystore",
- "parking_lot",
- "prost 0.13.5",
- "rand 0.9.5",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
  "socket2",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "tracing",
- "x509-parser",
-]
-
-[[package]]
-name = "celeborn-worker"
-version = "0.7.0"
-dependencies = [
- "byteorder",
- "bytes",
- "celeborn-common",
- "celeborn-fetch",
- "celeborn-http",
- "celeborn-metrics",
- "celeborn-proto",
- "celeborn-rpc",
- "celeborn-storage",
- "celeborn-transport",
- "chrono",
- "dashmap",
- "futures",
- "parking_lot",
- "prost 0.13.5",
- "rand 0.9.5",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "uuid",
+ "whoami",
+ "x509-parser",
 ]
 
 [[package]]
@@ -1131,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.22"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
+checksum = "3ed6bc133d1596e01ed1c7cffec4c4e3cf6de9ff0e22bd3e805c89977614a2a7"
 dependencies = [
  "base64 0.23.1",
  "bytes",

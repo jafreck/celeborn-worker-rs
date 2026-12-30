@@ -5,7 +5,7 @@ Thank you for your interest in contributing to `celeborn-worker-rs`.
 ## Prerequisites
 
 - **Rust** `>= 1.89` (2021 edition, with `rustfmt` and `clippy`)
-- **`protoc`** (Protocol Buffers compiler, required by `prost-build` in `celeborn-proto`)
+- **`protoc`** (Protocol Buffers compiler, required by `prost-build`)
 
 ## Engineering Standards
 
@@ -19,9 +19,10 @@ Run the same checks enforced by CI before opening a pull request:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo publish --workspace --dry-run --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+cargo package --locked
 ```
 
 If you have [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) installed, also run:
@@ -33,5 +34,5 @@ cargo deny check
 ## Pull Request Process
 
 1. Branch from `main` with a focused change and matching unit tests.
-2. Ensure all CI checks (`Format`, `Check & Test`, `Supply Chain Audit`, `Verify Workspace Packaging`) pass.
+2. Ensure all CI checks (`Format`, `Check & Test`, `Supply Chain Audit`, `Cargo Package`) pass.
 3. Open a pull request describing the motivation, wire-compatibility impact, and verification performed.

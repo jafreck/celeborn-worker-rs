@@ -1,40 +1,24 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/celeborn-proto",
-    "crates/celeborn-common",
-    "crates/celeborn-metrics",
-    "crates/celeborn-transport",
-    "crates/celeborn-rpc",
-    "crates/celeborn-storage",
-    "crates/celeborn-fetch",
-    "crates/celeborn-http",
-    "crates/celeborn-worker",
-]
-
-[workspace.package]
+[package]
+name = "celeborn-worker-rs"
 version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.89"
+description = "100% safe-Rust drop-in replacement for the Apache Celeborn 0.7.0 Worker"
 repository = "https://github.com/jafreck/celeborn-worker-rs"
 readme = "README.md"
 keywords = ["celeborn", "shuffle", "spark", "flink", "distributed"]
 categories = ["network-programming", "database-implementations"]
+exclude = ["/.github/", "/openapi/", "/deny.toml"]
 
-[workspace.lints.rust]
+[[bin]]
+name = "celeborn-worker"
+path = "src/main.rs"
+
+[lints.rust]
 unsafe_code = "forbid"
 
-[workspace.dependencies]
-celeborn-proto = { version = "0.7.0", path = "crates/celeborn-proto" }
-celeborn-common = { version = "0.7.0", path = "crates/celeborn-common" }
-celeborn-metrics = { version = "0.7.0", path = "crates/celeborn-metrics" }
-celeborn-transport = { version = "0.7.0", path = "crates/celeborn-transport" }
-celeborn-rpc = { version = "0.7.0", path = "crates/celeborn-rpc" }
-celeborn-storage = { version = "0.7.0", path = "crates/celeborn-storage" }
-celeborn-fetch = { version = "0.7.0", path = "crates/celeborn-fetch" }
-celeborn-http = { version = "0.7.0", path = "crates/celeborn-http" }
-
+[dependencies]
 aws-lc-rs = "1"
 axum = "0.8"
 base64 = "0.22"
@@ -58,7 +42,6 @@ p12-keystore = "0.2"
 parking_lot = "0.12"
 percent-encoding = "2"
 prost = "0.13"
-prost-build = "0.13"
 quick-xml = "0.37"
 rand = "0.9"
 redb = "2"
@@ -74,7 +57,6 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 socket2 = "0.6"
-tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
@@ -86,3 +68,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 whoami = "1"
 x509-parser = "0.18"
+
+[build-dependencies]
+prost-build = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

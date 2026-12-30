@@ -10,7 +10,7 @@ Migrated autonomously from upstream Java/Scala [apache/celeborn](https://github.
 
 ## Highlights
 
-- **100% safe Rust:** `unsafe_code = "forbid"` enforced across the entire 9-crate workspace — zero `unsafe` blocks, zero JNI/FFI bindings.
+- **100% safe Rust:** `unsafe_code = "forbid"` enforced across the entire crate — zero `unsafe` blocks, zero JNI/FFI bindings.
 - **Protocol-native interoperability:** Wire-compatible with unchanged Apache Celeborn 0.7.0 JVM Masters (including 3-node Ratis HA failover), JVM Workers (bidirectional primary↔replica replication), and Java/C++ shuffle clients.
 - **Full Worker subsystem coverage:**
   - Reduce and map partitions (ordinary and merged push, multi-subpartition segment-granular streaming, chunk/range/batch-open/local-shuffle fetch, credit-based backpressure)
@@ -22,12 +22,12 @@ Migrated autonomously from upstream Java/Scala [apache/celeborn](https://github.
 
 ## Quickstart
 
-Requires Rust `>= 1.89` (2021 edition) and `protoc` (for `prost-build` in `celeborn-proto`).
+Requires Rust `>= 1.89` (2021 edition) and `protoc` (for `prost-build`).
 
 Install from crates.io (once published) or build the release worker binary from source:
 
 ```sh
-cargo install celeborn-worker --locked
+cargo install celeborn-worker-rs --locked
 # or build from source:
 cargo build --release --locked --bin celeborn-worker
 ```
@@ -49,25 +49,25 @@ CLI options (`celeborn-worker --help`):
 - `--internal-port PORT` — Port for internal communication (default: random)
 - `--properties-file FILE` — Path to a custom Celeborn properties file (default: `conf/celeborn-defaults.conf`)
 
-## Workspace Architecture
+## Module Architecture
 
-The worker is organized as a 9-crate Cargo workspace:
+Consolidated from its 9 modular migration units into a single `celeborn-worker-rs` crate shipping the `celeborn-worker` binary and a minimal public embedder facade (`WorkerServer`, `WorkerError`, `StartArgsOutcome`, `run_cli`), with internal subsystems encapsulated as `pub(crate)` modules:
 
-| Crate | Purpose |
+| Module | Purpose |
 | --- | --- |
-| `celeborn-proto` | Protobuf definitions (`TransportMessages.proto`) and core domain/file-metadata types |
-| `celeborn-common` | `CelebornConf`, configuration parsing, utilities, signal handling, and shared primitives |
-| `celeborn-metrics` | Metrics registry, counters/gauges/timers, wildcard config, and Prometheus exposition |
-| `celeborn-transport` | Netty-compatible framed TCP transport, PKCS#12 mTLS (`rustls`), SASL `DIGEST-MD5`, client/server pools |
-| `celeborn-rpc` | `NettyRpcEnv`, Java/V2 serialization, RPC endpoints, Master client, and Ratis HA failover |
-| `celeborn-storage` | Memory/disk/HDFS/S3 tiered writers, device flushers, external sorter, `redb` commit metadata recovery |
-| `celeborn-fetch` | `FetchHandler`, chunk/sub-range/bitmap reads, map-partition credit streams, and stream lifecycle |
-| `celeborn-http` | Axum HTTP server implementing OpenAPI `/api/v1/*`, legacy worker routes, and `/metrics/prometheus` |
-| `celeborn-worker` | Top-level `Worker` coordinator, `PushDataHandler`, `Controller`, lifecycle/drain, and CLI binary |
+| `proto` | Protobuf definitions (`TransportMessages.proto`) and core domain/file-metadata types |
+| `common` | `CelebornConf`, configuration parsing, utilities, signal handling, and shared primitives |
+| `metrics` | Metrics registry, counters/gauges/timers, wildcard config, and Prometheus exposition |
+| `transport` | Netty-compatible framed TCP transport, PKCS#12 mTLS (`rustls`), SASL `DIGEST-MD5`, client/server pools |
+| `rpc` | `NettyRpcEnv`, Java/V2 serialization, RPC endpoints, Master client, and Ratis HA failover |
+| `storage` | Memory/disk/HDFS/S3 tiered writers, device flushers, external sorter, `redb` commit metadata recovery |
+| `fetch` | `FetchHandler`, chunk/sub-range/bitmap reads, map-partition credit streams, and stream lifecycle |
+| `http` | Axum HTTP server implementing OpenAPI `/api/v1/*`, legacy worker routes, and `/metrics/prometheus` |
+| `worker` | Top-level `Worker` coordinator, `PushDataHandler`, `Controller`, lifecycle/drain, and CLI entrypoint |
 
 ## Migration Provenance ([RAA](https://github.com/jafreck/RewriteAlmostAnything))
 
-This repository was generated end-to-end by **[Rewrite Almost Anything (RAA)](https://github.com/jafreck/RewriteAlmostAnything)** using the Celeborn Worker migration configuration ([`examples/celeborn-worker`](https://github.com/jafreck/RewriteAlmostAnything/tree/main/examples/celeborn-worker)).
+This repository was generated end-to-end by **[Rewrite Almost Anything (RAA)](https://github.com/jafreck/RewriteAlmostAnything)** using the Celeborn Worker migration configuration ([`examples/celeborn-worker`](https://github.com/jafreck/RewriteAlmostAnything/tree/main/examples/celeborn-worker)), then consolidated from its 9 modular migration units into a single publishable `celeborn-worker-rs` crate.
 
 ### Migration Statistics
 
@@ -81,7 +81,7 @@ This repository was generated end-to-end by **[Rewrite Almost Anything (RAA)](ht
 | Agent calls | 114 calls (3 passing finalization repairs across 9 total finalization repair attempts) |
 | Tokens spent | 558.4M total (552.0M input [519.7M cached, 32.4M uncached] / 6.4M output) |
 | Active migration duration | 14h 22m 46s |
-| Rust unit tests | 334 passed (14 test suites) |
+| Rust unit tests | 625 passed |
 | Live interoperability oracle | **53/53 scenarios passed** |
 
 ### Live Interoperability Oracle Coverage
@@ -98,8 +98,10 @@ All 53 live oracle scenarios passed against pinned Apache Celeborn 0.7.0 JVM bin
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+cargo package --locked
 ```
 
 ## License

@@ -46,9 +46,14 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --locked
+      - name: Docs
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
 
   audit:
     name: Supply Chain Audit
@@ -65,7 +70,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   package:
-    name: Verify Workspace Packaging
+    name: Cargo Package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,5 +78,5 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Dry-run workspace publish
-        run: cargo publish --workspace --dry-run --locked
+      - name: Verify crate package
+        run: cargo package --locked
