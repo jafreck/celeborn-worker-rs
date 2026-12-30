@@ -1,0 +1,6 @@
+.baseline/
+.build/
+results/
+tmp/
+*.log
+__pycache__/

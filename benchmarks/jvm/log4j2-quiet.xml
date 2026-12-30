@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="stderr" target="SYSTEM_ERR">
+      <PatternLayout pattern="%d{HH:mm:ss.SSS} %-5level %c{1}: %msg%n"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <Root level="WARN">
+      <AppenderRef ref="stderr"/>
+    </Root>
+    <Logger name="org.apache.celeborn" level="WARN"/>
+    <Logger name="io.netty" level="ERROR"/>
+  </Loggers>
+</Configuration>
