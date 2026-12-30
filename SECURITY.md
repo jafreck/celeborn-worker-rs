@@ -2,9 +2,9 @@
 
 ## Supported Versions
 
-| Version | Supported |
-| --- | --- |
-| `0.7.x` | Yes |
+| Version | Apache Celeborn Target | Supported |
+| --- | --- | --- |
+| `0.1.x` | `0.7.0` | Yes |
 
 ## Reporting a Vulnerability
 

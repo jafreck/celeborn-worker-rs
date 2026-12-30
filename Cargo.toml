@@ -1,6 +1,6 @@
 [package]
 name = "celeborn-worker-rs"
-version = "0.7.0"
+version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.95"
@@ -10,6 +10,9 @@ readme = "README.md"
 keywords = ["celeborn", "shuffle", "spark", "flink", "distributed"]
 categories = ["network-programming", "database-implementations"]
 exclude = ["/.github/", "/openapi/", "/deny.toml", "/benchmarks/"]
+
+[package.metadata.celeborn]
+upstream-version = "0.7.0"
 
 [[bin]]
 name = "celeborn-worker"
