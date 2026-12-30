@@ -12,7 +12,6 @@ import argparse
 import atexit
 import ctypes
 import datetime as dt
-import glob
 import json
 import math
 import os
@@ -76,11 +75,7 @@ JVM_WORKER_FLAGS = [
     *COMMON_JVM_MODULE_FLAGS,
 ]
 
-JVM_MASTER_FLAGS = [
-    "-Xms512m",
-    "-Xmx1g",
-    *COMMON_JVM_MODULE_FLAGS,
-]
+JVM_MASTER_FLAGS = ["-Xms512m", "-Xmx1g", *COMMON_JVM_MODULE_FLAGS]
 
 JVM_CLIENT_FLAGS = [
     "-Xms512m",
@@ -137,9 +132,8 @@ def resolve_tokio_threads(mode: str, replicated: bool) -> int | None:
     if m == "match":
         return 8 if replicated else 4
     n = int(m)
-    if n <= 0:
-        return None
-    return n
+    return n if n > 0 else None
+
 
 _ACTIVE_PROCS: list[subprocess.Popen[Any]] = []
 _TEMP_DIRS: list[Path] = []
@@ -253,8 +247,7 @@ if platform.system() == "Darwin":
 
     def read_proc_stats(pid: int) -> dict[str, float] | None:
         info = _RusageInfoV4()
-        rc = _LIBSYSTEM.proc_pid_rusage(pid, 4, ctypes.byref(info))
-        if rc != 0:
+        if _LIBSYSTEM.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
             return None
         scale = _TIMEBASE.numer / _TIMEBASE.denom / 1e9
         return {
@@ -263,8 +256,6 @@ if platform.system() == "Darwin":
             "lifetime_max_phys_footprint_bytes": float(info.ri_lifetime_max_phys_footprint),
             "user_s": float(info.ri_user_time) * scale,
             "sys_s": float(info.ri_system_time) * scale,
-            "disk_read_bytes": float(info.ri_diskio_bytesread),
-            "disk_write_bytes": float(info.ri_diskio_byteswritten),
         }
 else:
     _CLK_TCK = os.sysconf("SC_CLK_TCK")
@@ -288,8 +279,6 @@ else:
                 "lifetime_max_phys_footprint_bytes": rss_bytes,
                 "user_s": user_s,
                 "sys_s": sys_s,
-                "disk_read_bytes": 0.0,
-                "disk_write_bytes": 0.0,
             }
         except OSError:
             return None
@@ -320,12 +309,11 @@ class WorkerResourceMonitor:
     def on_phase_boundary(self, boundary: str) -> None:
         if boundary.endswith("_start"):
             phase = boundary[: -len("_start")]
-            snap: dict[str, dict[str, float]] = {}
-            for w in self.workers:
-                st = read_proc_stats(w["proc"].pid)
-                if st is not None:
-                    snap[w["label"]] = st
-            self._phase_starts[phase] = snap
+            self._phase_starts[phase] = {
+                w["label"]: st
+                for w in self.workers
+                if (st := read_proc_stats(w["proc"].pid)) is not None
+            }
         elif boundary.endswith("_end"):
             phase = boundary[: -len("_end")]
             starts = self._phase_starts.pop(phase, None)
@@ -333,8 +321,7 @@ class WorkerResourceMonitor:
                 return
             acc = self.phase_cpu.setdefault(phase, {"user_s": 0.0, "sys_s": 0.0})
             for w in self.workers:
-                lbl = w["label"]
-                b = starts.get(lbl)
+                b = starts.get(w["label"])
                 a = read_proc_stats(w["proc"].pid)
                 if b is not None and a is not None:
                     acc["user_s"] += max(0.0, a["user_s"] - b["user_s"])
@@ -342,8 +329,7 @@ class WorkerResourceMonitor:
 
     def snapshot_idle(self) -> None:
         for w in self.workers:
-            st = read_proc_stats(w["proc"].pid)
-            if st is not None:
+            if (st := read_proc_stats(w["proc"].pid)) is not None:
                 self.idle[w["label"]] = st
 
     def start_measured(self) -> None:
@@ -383,8 +369,7 @@ class WorkerResourceMonitor:
             self._thread.join(timeout=2.0)
         self._sample_once()
         for w in self.workers:
-            st = read_proc_stats(w["proc"].pid)
-            if st is not None:
+            if (st := read_proc_stats(w["proc"].pid)) is not None:
                 self.after[w["label"]] = st
 
     def summarize(
@@ -402,11 +387,8 @@ class WorkerResourceMonitor:
         fetched_gib = fetched_bytes / gib if fetched_bytes > 0 else 0.0
 
         per_worker: dict[str, Any] = {}
-        total_user_s = 0.0
-        total_sys_s = 0.0
-        total_idle_rss = 0.0
-        total_idle_phys = 0.0
-        total_lifetime_max_phys = 0.0
+        total_user_s = total_sys_s = 0.0
+        total_idle_rss = total_idle_phys = total_lifetime_max_phys = 0.0
 
         for w in self.workers:
             lbl = w["label"]
@@ -419,9 +401,9 @@ class WorkerResourceMonitor:
             total_sys_s += sys_s
             idle_rss = idle.get("rss_bytes", 0.0)
             idle_phys = idle.get("phys_footprint_bytes", 0.0)
+            lifetime_max = a.get("lifetime_max_phys_footprint_bytes", 0.0)
             total_idle_rss += idle_rss
             total_idle_phys += idle_phys
-            lifetime_max = a.get("lifetime_max_phys_footprint_bytes", 0.0)
             total_lifetime_max_phys += lifetime_max
 
             rss_list = self.samples_rss[lbl] or [a.get("rss_bytes", 0.0)]
@@ -446,20 +428,18 @@ class WorkerResourceMonitor:
         tot_rss_list = self.total_rss_samples or [0.0]
         tot_phys_list = self.total_phys_samples or [0.0]
 
+        phase_gib = {"push": pushed_wire_gib, "fetch": fetched_gib}
         by_phase: dict[str, Any] = {}
         for phase, vals in self.phase_cpu.items():
-            pu = vals["user_s"]
-            ps = vals["sys_s"]
+            pu, ps = vals["user_s"], vals["sys_s"]
             pt = pu + ps
             entry: dict[str, Any] = {
                 "cpu_user_s": round(pu, 4),
                 "cpu_sys_s": round(ps, 4),
                 "cpu_total_s": round(pt, 4),
             }
-            if phase == "push" and pushed_wire_gib > 0:
-                entry["cpu_s_per_gib"] = round(pt / pushed_wire_gib, 4)
-            elif phase == "fetch" and fetched_gib > 0:
-                entry["cpu_s_per_gib"] = round(pt / fetched_gib, 4)
+            if phase_gib.get(phase, 0.0) > 0:
+                entry["cpu_s_per_gib"] = round(pt / phase_gib[phase], 4)
             by_phase[phase] = entry
 
         return {
@@ -491,7 +471,7 @@ def percentile(values: list[float], p: float) -> float:
     return s[idx]
 
 
-def summary_stats(values: list[float]) -> dict[str, float]:
+def summary_stats(values: list[float]) -> dict[str, Any]:
     s = sorted(values)
     q25 = percentile(s, 0.25)
     q75 = percentile(s, 0.75)
@@ -506,13 +486,6 @@ def summary_stats(values: list[float]) -> dict[str, float]:
         "max": round(s[-1], 2),
         "samples": [round(v, 2) for v in values],
     }
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def free_ports(count: int) -> list[int]:
@@ -538,15 +511,13 @@ def http_json(url: str, method: str = "GET", timeout: float = 60.0) -> dict[str,
 
 
 def directory_size_bytes(path: Path) -> tuple[int, int]:
-    total = 0
-    files = 0
+    total = files = 0
     if not path.exists():
         return 0, 0
     for root, _dirs, filenames in os.walk(path):
         for fn in filenames:
-            fp = os.path.join(root, fn)
             try:
-                total += os.path.getsize(fp)
+                total += os.path.getsize(os.path.join(root, fn))
                 files += 1
             except OSError:
                 pass
@@ -589,7 +560,7 @@ def resolve_celeborn_classpath(celeborn_source: Path) -> tuple[str, str]:
             "multipart-uploader/multipart-uploader-oss/target/classes",
         ]
     ]
-    worker_jars_dir = celeborn_source / "worker" / "target" / f"scala-2.12" / "jars"
+    worker_jars_dir = celeborn_source / "worker" / "target" / "scala-2.12" / "jars"
     if not worker_jars_dir.exists():
         raise FileNotFoundError(f"Celeborn worker dependency JARs not found at {worker_jars_dir}")
     project_cp = ":".join([
@@ -599,8 +570,7 @@ def resolve_celeborn_classpath(celeborn_source: Path) -> tuple[str, str]:
         str(celeborn_source / "client/target/celeborn-client_2.12-0.7.0.jar"),
         *codec_jars,
     ])
-    runtime_cp = f"{BUILD_CLASSES_DIR}:{project_cp}"
-    return project_cp, runtime_cp
+    return project_cp, f"{BUILD_CLASSES_DIR}:{project_cp}"
 
 
 def compile_bench_jvm(celeborn_source: Path, force: bool = False) -> str:
@@ -609,13 +579,11 @@ def compile_bench_jvm(celeborn_source: Path, force: bool = False) -> str:
     if not force and marker.exists() and marker.stat().st_mtime >= SCALA_SRC.stat().st_mtime:
         return runtime_cp
 
-    m2 = Path.home() / ".m2" / "repository"
-    scala_root = m2 / "org" / "scala-lang"
-    scala_cp = ":".join([
-        str(scala_root / "scala-compiler" / SCALA_VERSION / f"scala-compiler-{SCALA_VERSION}.jar"),
-        str(scala_root / "scala-library" / SCALA_VERSION / f"scala-library-{SCALA_VERSION}.jar"),
-        str(scala_root / "scala-reflect" / SCALA_VERSION / f"scala-reflect-{SCALA_VERSION}.jar"),
-    ])
+    scala_root = Path.home() / ".m2" / "repository" / "org" / "scala-lang"
+    scala_cp = ":".join(
+        str(scala_root / mod / SCALA_VERSION / f"{mod}-{SCALA_VERSION}.jar")
+        for mod in ("scala-compiler", "scala-library", "scala-reflect")
+    )
     if BUILD_CLASSES_DIR.exists():
         shutil.rmtree(BUILD_CLASSES_DIR)
     BUILD_CLASSES_DIR.mkdir(parents=True, exist_ok=True)
@@ -651,20 +619,20 @@ def write_worker_properties(
     storage_dir: Path,
     extra_props: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    props = dict(SHARED_WORKER_TUNING)
-    props["celeborn.master.endpoints"] = f"127.0.0.1:{master_port}"
-    props["celeborn.master.internal.endpoints"] = f"127.0.0.1:{master_port}"
-    props["celeborn.worker.rpc.port"] = str(ports["rpc"])
-    props["celeborn.worker.push.port"] = str(ports["push"])
-    props["celeborn.worker.fetch.port"] = str(ports["fetch"])
-    props["celeborn.worker.replicate.port"] = str(ports["replicate"])
-    props["celeborn.worker.http.port"] = str(ports["http"])
-    props["celeborn.worker.http.host"] = "127.0.0.1"
-    props["celeborn.worker.storage.dirs"] = f"{storage_dir}:disktype=SSD:flushthread=4"
-    if extra_props:
-        props.update(extra_props)
-    lines = [f"{k}={v}" for k, v in sorted(props.items())]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    props = {
+        **SHARED_WORKER_TUNING,
+        "celeborn.master.endpoints": f"127.0.0.1:{master_port}",
+        "celeborn.master.internal.endpoints": f"127.0.0.1:{master_port}",
+        "celeborn.worker.rpc.port": str(ports["rpc"]),
+        "celeborn.worker.push.port": str(ports["push"]),
+        "celeborn.worker.fetch.port": str(ports["fetch"]),
+        "celeborn.worker.replicate.port": str(ports["replicate"]),
+        "celeborn.worker.http.port": str(ports["http"]),
+        "celeborn.worker.http.host": "127.0.0.1",
+        "celeborn.worker.storage.dirs": f"{storage_dir}:disktype=SSD:flushthread=4",
+        **(extra_props or {}),
+    }
+    path.write_text("\n".join(f"{k}={v}" for k, v in sorted(props.items())) + "\n", encoding="utf-8")
     return props
 
 
@@ -687,15 +655,9 @@ def start_master(
         str(control_port),
         storage_types,
     ]
-    env = dict(os.environ)
-    env["CELEBORN_LOCAL_HOSTNAME"] = "127.0.0.1"
+    env = {**os.environ, "CELEBORN_LOCAL_HOSTNAME": "127.0.0.1"}
     proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=err_fh,
-        text=True,
-        env=env,
-        start_new_session=True,
+        cmd, stdout=subprocess.PIPE, stderr=err_fh, text=True, env=env, start_new_session=True
     )
     _ACTIVE_PROCS.append(proc)
 
@@ -711,8 +673,7 @@ def start_master(
             time.sleep(0.05)
             continue
         if line.startswith("BENCH_EVENT "):
-            ev = json.loads(line[len("BENCH_EVENT "):])
-            if ev.get("event") == "master_ready":
+            if json.loads(line[len("BENCH_EVENT "):]).get("event") == "master_ready":
                 return proc, master_port, control_port
     terminate_proc(proc)
     raise TimeoutError("Timed out waiting for BenchMaster ready event")
@@ -746,8 +707,7 @@ def spawn_worker(
     log_path = work_dir / f"worker-{label}.log"
     log_fh = open(log_path, "w", encoding="utf-8")
 
-    env = dict(os.environ)
-    env["CELEBORN_LOCAL_HOSTNAME"] = "127.0.0.1"
+    env = {**os.environ, "CELEBORN_LOCAL_HOSTNAME": "127.0.0.1"}
     if kind == "jvm":
         cmd = [
             "java",
@@ -767,23 +727,13 @@ def spawn_worker(
             env["TOKIO_WORKER_THREADS"] = str(rust_tokio_threads)
         else:
             env.pop("TOKIO_WORKER_THREADS", None)
-        cmd = [
-            str(rust_bin),
-            "--host",
-            "127.0.0.1",
-            "--properties-file",
-            str(props_path),
-        ]
+        cmd = [str(rust_bin), "--host", "127.0.0.1", "--properties-file", str(props_path)]
     else:
         raise ValueError(f"Unknown worker kind: {kind}")
 
     t_spawn = time.perf_counter()
     proc = subprocess.Popen(
-        cmd,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        env=env,
-        start_new_session=True,
+        cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env, start_new_session=True
     )
     _ACTIVE_PROCS.append(proc)
     return {
@@ -810,7 +760,8 @@ def wait_worker_registered(worker: dict[str, Any], control_port: int, timeout_ms
                 pass
             log_tail = worker["log_path"].read_text(encoding="utf-8", errors="replace")[-3000:]
             raise RuntimeError(
-                f"Worker {worker['label']} ({worker['kind']}) exited during startup (rc={worker['proc'].returncode}):\n{log_tail}"
+                f"Worker {worker['label']} ({worker['kind']}) exited during startup "
+                f"(rc={worker['proc'].returncode}):\n{log_tail}"
             )
         chunk_ms = min(2000, max(100, int((deadline - time.monotonic()) * 1000)))
         url = f"http://127.0.0.1:{control_port}/wait-worker?rpcPort={worker['ports']['rpc']}&timeoutMs={chunk_ms}"
@@ -828,7 +779,9 @@ def wait_worker_registered(worker: dict[str, Any], control_port: int, timeout_ms
                     f"Worker {worker['label']} ({worker['kind']}) failed to register ({err.code}):\n{log_tail}"
                 ) from err
     log_tail = worker["log_path"].read_text(encoding="utf-8", errors="replace")[-3000:]
-    raise RuntimeError(f"Worker {worker['label']} ({worker['kind']}) did not register within {timeout_ms}ms:\n{log_tail}")
+    raise RuntimeError(
+        f"Worker {worker['label']} ({worker['kind']}) did not register within {timeout_ms}ms:\n{log_tail}"
+    )
 
 
 def stop_worker(worker: dict[str, Any]) -> None:
@@ -842,10 +795,9 @@ def stop_worker(worker: dict[str, Any]) -> None:
 def run_client_session(
     runtime_cp: str,
     client_cfg: dict[str, Any],
-    monitor: WorkerResourceMonitor | None,
     work_dir: Path,
     tag: str,
-    on_client_warmup_done: Callable[[], tuple[WorkerResourceMonitor, dict[str, str]]] | None = None,
+    on_client_warmup_done: Callable[[], tuple[WorkerResourceMonitor, dict[str, str]]],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any], dict[str, Any], dict[str, Any]]:
     cfg_path = work_dir / f"client-{tag}.json"
     cfg_path.write_text(json.dumps(client_cfg, indent=2), encoding="utf-8")
@@ -861,8 +813,7 @@ def run_client_session(
         "org.apache.celeborn.bench.BenchClient",
         str(cfg_path),
     ]
-    env = dict(os.environ)
-    env["CELEBORN_LOCAL_HOSTNAME"] = "127.0.0.1"
+    env = {**os.environ, "CELEBORN_LOCAL_HOSTNAME": "127.0.0.1"}
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -874,7 +825,7 @@ def run_client_session(
     )
     _ACTIVE_PROCS.append(proc)
 
-    warm_monitor: WorkerResourceMonitor | None = monitor
+    warm_monitor: WorkerResourceMonitor | None = None
     cold_monitor: WorkerResourceMonitor | None = None
     updated_labels: dict[str, str] | None = None
     cold_data: dict[str, Any] | None = None
@@ -891,8 +842,7 @@ def run_client_session(
             ev = json.loads(line[len("BENCH_EVENT "):])
             name = ev.get("event")
             if name == "client_warmup_done":
-                if on_client_warmup_done is not None:
-                    warm_monitor, updated_labels = on_client_warmup_done()
+                warm_monitor, updated_labels = on_client_warmup_done()
             elif name == "cold_ready":
                 if warm_monitor is None:
                     raise RuntimeError("Target worker monitor not initialized before cold_ready")
@@ -900,10 +850,8 @@ def run_client_session(
                 cold_monitor.idle = dict(warm_monitor.idle)
                 cold_monitor.start_measured()
                 active_monitor = cold_monitor
-                if updated_labels is not None:
-                    proc.stdin.write(f"GO_COLD {json.dumps(updated_labels)}\n")
-                else:
-                    proc.stdin.write("GO_COLD\n")
+                go_cmd = f"GO_COLD {json.dumps(updated_labels)}\n" if updated_labels is not None else "GO_COLD\n"
+                proc.stdin.write(go_cmd)
                 proc.stdin.flush()
             elif name == "cold_done":
                 if active_monitor is not None:
@@ -952,10 +900,9 @@ def run_client_session(
         logical_bytes = int(data["bytesPushed"])
         fetched_bytes = int(data["bytesFetched"])
         pushed_wire_bytes = logical_bytes * replicate_mult
-        wire_bytes = pushed_wire_bytes + fetched_bytes
         return mon.summarize(
             logical_bytes=logical_bytes,
-            wire_bytes=wire_bytes,
+            wire_bytes=pushed_wire_bytes + fetched_bytes,
             pushed_wire_bytes=pushed_wire_bytes,
             fetched_bytes=fetched_bytes,
         )
@@ -965,64 +912,47 @@ def run_client_session(
         if cold_data is not None and cold_monitor is not None
         else None
     )
-    warm_resources = _summarize_phase(warm_monitor, measure_data)
-    return cold_data, cold_resources, warmup_data, measure_data, warm_resources
+    return cold_data, cold_resources, warmup_data, measure_data, _summarize_phase(warm_monitor, measure_data)
 
 
 # ---------------------------------------------------------------------------
-# Benchmark Scenarios
+# Trial Aggregation & Scenario Runners
 # ---------------------------------------------------------------------------
+
+_PHASE_SUMMARY_METRICS: list[tuple[str, Callable[[dict[str, Any], dict[str, Any]], float]]] = [
+    ("push_mib_per_sec", lambda m, _r: float(m["pushMiBPerSec"])),
+    ("fetch_mib_per_sec", lambda m, _r: float(m["fetchMiBPerSec"])),
+    ("end_to_end_mib_per_sec", lambda m, _r: float(m["endToEndMiBPerSec"])),
+    ("commit_seconds", lambda m, _r: float(m["commitSeconds"])),
+    ("p50_ms", lambda m, _r: float(m.get("pushLatency", {}).get("overall", {}).get("p50_ms", 0.0))),
+    ("p95_ms", lambda m, _r: float(m.get("pushLatency", {}).get("overall", {}).get("p95_ms", 0.0))),
+    ("p99_ms", lambda m, _r: float(m.get("pushLatency", {}).get("overall", {}).get("p99_ms", 0.0))),
+    ("p99_9_ms", lambda m, _r: float(m.get("pushLatency", {}).get("overall", {}).get("p99_9_ms", 0.0))),
+    ("idle_rss_mib", lambda _m, r: float(r["idle_rss_mib"])),
+    ("steady_median_rss_mib", lambda _m, r: float(r["steady_median_rss_mib"])),
+    ("peak_rss_mib", lambda _m, r: float(r["peak_rss_mib"])),
+    ("peak_phys_footprint_mib", lambda _m, r: float(r["peak_phys_footprint_mib"])),
+    ("cpu_total_s", lambda _m, r: float(r["cpu_total_s"])),
+    ("cpu_s_per_gib_wire", lambda _m, r: float(r["cpu_s_per_gib_wire"] or 0.0)),
+    ("push_cpu_s_per_gib", lambda _m, r: float(r.get("by_phase", {}).get("push", {}).get("cpu_s_per_gib") or 0.0)),
+    ("fetch_cpu_s_per_gib", lambda _m, r: float(r.get("by_phase", {}).get("fetch", {}).get("cpu_s_per_gib") or 0.0)),
+]
+
 
 def _summarize_phase_trials(
     trials: list[dict[str, Any]],
     measured_key: str,
     resources_key: str,
 ) -> dict[str, Any]:
-    push_vals = [float(t[measured_key]["pushMiBPerSec"]) for t in trials]
-    fetch_vals = [float(t[measured_key]["fetchMiBPerSec"]) for t in trials]
-    e2e_vals = [float(t[measured_key]["endToEndMiBPerSec"]) for t in trials]
-    commit_vals = [float(t[measured_key]["commitSeconds"]) for t in trials]
-    p50_vals = [float(t[measured_key].get("pushLatency", {}).get("overall", {}).get("p50_ms", 0.0)) for t in trials]
-    p95_vals = [float(t[measured_key].get("pushLatency", {}).get("overall", {}).get("p95_ms", 0.0)) for t in trials]
-    p99_vals = [float(t[measured_key].get("pushLatency", {}).get("overall", {}).get("p99_ms", 0.0)) for t in trials]
-    p999_vals = [float(t[measured_key].get("pushLatency", {}).get("overall", {}).get("p99_9_ms", 0.0)) for t in trials]
-    peak_rss_vals = [float(t[resources_key]["peak_rss_mib"]) for t in trials]
-    med_rss_vals = [float(t[resources_key]["steady_median_rss_mib"]) for t in trials]
-    idle_rss_vals = [float(t[resources_key]["idle_rss_mib"]) for t in trials]
-    peak_phys_vals = [float(t[resources_key]["peak_phys_footprint_mib"]) for t in trials]
-    cpu_total_vals = [float(t[resources_key]["cpu_total_s"]) for t in trials]
-    cpu_wire_vals = [float(t[resources_key]["cpu_s_per_gib_wire"] or 0.0) for t in trials]
-    push_cpu_gib = [
-        float(t[resources_key].get("by_phase", {}).get("push", {}).get("cpu_s_per_gib") or 0.0)
-        for t in trials
-    ]
-    fetch_cpu_gib = [
-        float(t[resources_key].get("by_phase", {}).get("fetch", {}).get("cpu_s_per_gib") or 0.0)
-        for t in trials
-    ]
     return {
-        "push_mib_per_sec": summary_stats(push_vals),
-        "fetch_mib_per_sec": summary_stats(fetch_vals),
-        "end_to_end_mib_per_sec": summary_stats(e2e_vals),
-        "commit_seconds": summary_stats(commit_vals),
-        "p50_ms": summary_stats(p50_vals),
-        "p95_ms": summary_stats(p95_vals),
-        "p99_ms": summary_stats(p99_vals),
-        "p99_9_ms": summary_stats(p999_vals),
-        "idle_rss_mib": summary_stats(idle_rss_vals),
-        "steady_median_rss_mib": summary_stats(med_rss_vals),
-        "peak_rss_mib": summary_stats(peak_rss_vals),
-        "peak_phys_footprint_mib": summary_stats(peak_phys_vals),
-        "cpu_total_s": summary_stats(cpu_total_vals),
-        "cpu_s_per_gib_wire": summary_stats(cpu_wire_vals),
-        "push_cpu_s_per_gib": summary_stats(push_cpu_gib),
-        "fetch_cpu_s_per_gib": summary_stats(fetch_cpu_gib),
+        name: summary_stats([extract(t[measured_key], t[resources_key]) for t in trials])
+        for name, extract in _PHASE_SUMMARY_METRICS
     }
 
 
 def aggregate_trial_records(trials: list[dict[str, Any]]) -> dict[str, Any]:
-    """Computes median + IQR summary across interleaved trials (both cold/unwarmed and
-    C2-warmed steady-state) and selects the representative median-push trial.
+    """Computes median + IQR summary across interleaved trials (cold and warm)
+    and selects the representative median-push trial.
     """
     assert trials
     push_vals = [float(t["measured"]["pushMiBPerSec"]) for t in trials]
@@ -1061,14 +991,8 @@ def run_cold_start_benchmark(
                 run_dir = scen_dir / f"{kind}-run-{i}"
                 run_dir.mkdir(parents=True, exist_ok=True)
                 worker = spawn_worker(
-                    kind,
-                    f"{kind}-{i}",
-                    master_port,
-                    runtime_cp,
-                    rust_bin,
-                    run_dir,
-                    extra_props=base_worker_props,
-                    rust_tokio_threads=rust_tokio_threads,
+                    kind, f"{kind}-{i}", master_port, runtime_cp, rust_bin, run_dir,
+                    extra_props=base_worker_props, rust_tokio_threads=rust_tokio_threads,
                 )
                 try:
                     ms = wait_worker_registered(worker, control_port)
@@ -1092,240 +1016,73 @@ def run_cold_start_benchmark(
     return {
         "runs_per_worker": runs,
         "rust_tokio_threads": rust_tokio_threads,
-        "jvm": {
-            "startup_ms": summary_stats(results["jvm"]),
-            "idle_rss_mib": summary_stats(idle_rss["jvm"]),
-            "idle_phys_footprint_mib": summary_stats(idle_phys["jvm"]),
-        },
-        "rust": {
-            "startup_ms": summary_stats(results["rust"]),
-            "idle_rss_mib": summary_stats(idle_rss["rust"]),
-            "idle_phys_footprint_mib": summary_stats(idle_phys["rust"]),
+        **{
+            kind: {
+                "startup_ms": summary_stats(results[kind]),
+                "idle_rss_mib": summary_stats(idle_rss[kind]),
+                "idle_phys_footprint_mib": summary_stats(idle_phys[kind]),
+            }
+            for kind in ("jvm", "rust")
         },
     }
 
 
-def run_single_worker_scenario(
+def run_scenario(
     name: str,
     title: str,
     runtime_cp: str,
     rust_bin: Path,
     tmp_root: Path,
     storage_types: str,
-    extra_worker_props: dict[str, str],
+    worker_props: dict[str, str],
     client_template: dict[str, Any],
     trials: int,
     rust_tokio_threads: int | None,
+    replicated: bool = False,
     assert_zero_disk: bool = False,
 ) -> dict[str, Any]:
+    """Runs an interleaved multi-trial scenario for either single-worker (jvm vs rust)
+    or 2-worker replicated topologies (jvm_to_jvm, rust_to_rust, mixed_interop).
+    """
     print(f"\n=== {title} ({trials} interleaved trial{'s' if trials != 1 else ''}) ===", flush=True)
     scen_dir = tmp_root / name
     scen_dir.mkdir(parents=True, exist_ok=True)
-    out: dict[str, Any] = {
-        "storage_types": storage_types,
-        "extra_worker_props": extra_worker_props,
-        "trials": trials,
-        "rust_tokio_threads": rust_tokio_threads,
-        "workload": {
-            "mode": client_template["mode"],
-            "cold": client_template.get("cold"),
-            "warmup": client_template["warmup"],
-            "measure": client_template["measure"],
-        },
-    }
 
-    per_kind_trials: dict[str, list[dict[str, Any]]] = {"jvm": [], "rust": []}
+    if replicated:
+        topo_specs: dict[str, list[tuple[str, str]]] = {
+            "jvm_to_jvm": [("jvm", "jvm-1"), ("jvm", "jvm-2")],
+            "rust_to_rust": [("rust", "rust-1"), ("rust", "rust-2")],
+            "mixed_interop": [("jvm", "jvm-worker"), ("rust", "rust-worker")],
+        }
+        even_order = ["jvm_to_jvm", "rust_to_rust", "mixed_interop"]
+        odd_order = ["rust_to_rust", "jvm_to_jvm", "mixed_interop"]
+    else:
+        topo_specs = {"jvm": [("jvm", "jvm")], "rust": [("rust", "rust")]}
+        even_order = ["jvm", "rust"]
+        odd_order = ["rust", "jvm"]
 
-    for trial_idx in range(trials):
-        order = ["jvm", "rust"] if trial_idx % 2 == 0 else ["rust", "jvm"]
-        for kind in order:
-            run_dir = scen_dir / f"{kind}-t{trial_idx}"
-            run_dir.mkdir(parents=True, exist_ok=True)
-            master_proc, master_port, control_port = start_master(runtime_cp, storage_types, run_dir)
-            prewarm_worker: dict[str, Any] | None = None
-            worker: dict[str, Any] | None = None
-            reg_ms = 0.0
-            try:
-                # Start throwaway Rust worker to C2-warm BenchClient & BenchMaster before
-                # spawning the brand-new cold target worker.
-                prewarm_dir = run_dir / "prewarm"
-                prewarm_dir.mkdir(parents=True, exist_ok=True)
-                prewarm_worker = spawn_worker(
-                    "rust",
-                    "prewarm",
-                    master_port,
-                    runtime_cp,
-                    rust_bin,
-                    prewarm_dir,
-                    extra_props=extra_worker_props,
-                    rust_tokio_threads=rust_tokio_threads,
-                )
-                wait_worker_registered(prewarm_worker, control_port)
-
-                def _swap_to_cold_target() -> tuple[WorkerResourceMonitor, dict[str, str]]:
-                    nonlocal prewarm_worker, worker, reg_ms
-                    if prewarm_worker is not None:
-                        stop_worker(prewarm_worker)
-                        prewarm_worker = None
-                    shutil.rmtree(prewarm_dir, ignore_errors=True)
-                    http_json(f"http://127.0.0.1:{control_port}/clear-workers", method="POST")
-
-                    worker = spawn_worker(
-                        kind,
-                        kind,
-                        master_port,
-                        runtime_cp,
-                        rust_bin,
-                        run_dir,
-                        extra_props=extra_worker_props,
-                        rust_tokio_threads=rust_tokio_threads,
-                    )
-                    reg_ms = wait_worker_registered(worker, control_port)
-                    time.sleep(0.25)
-                    mon = WorkerResourceMonitor([worker], interval_s=0.1)
-                    mon.snapshot_idle()
-                    labels = {f"127.0.0.1:{worker['ports']['push']}": kind}
-                    return mon, labels
-
-                cfg = dict(client_template)
-                cfg["masterPort"] = master_port
-                cfg["storageTypes"] = storage_types
-                cfg["appId"] = f"bench-{name}-{kind}-t{trial_idx}"
-                cfg["clientWarmup"] = dict(client_template["warmup"])
-                cfg["workerLabels"] = {}
-
-                cold_measured, cold_resources, warmup, measured, resources = run_client_session(
-                    runtime_cp,
-                    cfg,
-                    None,
-                    run_dir,
-                    f"{name}-{kind}-t{trial_idx}",
-                    on_client_warmup_done=_swap_to_cold_target,
-                )
-                assert worker is not None
-                disk_bytes, disk_files = directory_size_bytes(worker["storage_dir"])
-                if assert_zero_disk and disk_bytes > 0:
-                    raise RuntimeError(
-                        f"Scenario {name} ({kind} trial {trial_idx + 1}) spilled {disk_bytes} bytes "
-                        f"({disk_files} files) to disk despite MEMORY tier assertion"
-                    )
-
-                record = {
-                    "trial": trial_idx,
-                    "order_index": order.index(kind),
-                    "register_ms": round(reg_ms, 2),
-                    "cold_measured": cold_measured,
-                    "cold_resources": cold_resources,
-                    "warmup": warmup,
-                    "measured": measured,
-                    "resources": resources,
-                    "post_run_disk_bytes": disk_bytes,
-                    "post_run_disk_files": disk_files,
-                }
-                per_kind_trials[kind].append(record)
-                lat = measured.get("pushLatency", {}).get("overall", {})
-                by_p = resources.get("by_phase", {})
-                push_cpu = by_p.get("push", {}).get("cpu_s_per_gib")
-                fetch_cpu = by_p.get("fetch", {}).get("cpu_s_per_gib")
-                cold_str = ""
-                if cold_measured is not None and cold_resources is not None:
-                    clat = cold_measured.get("pushLatency", {}).get("overall", {})
-                    cold_str = (
-                        f" | cold: push={cold_measured['pushMiBPerSec']:6.1f} "
-                        f"fetch={cold_measured['fetchMiBPerSec']:6.1f} "
-                        f"p99={clat.get('p99_ms', 0.0):5.2f}ms"
-                    )
-                print(
-                    f"  t{trial_idx + 1}/{trials} [{kind:4s}] warm: push={measured['pushMiBPerSec']:7.1f} MiB/s | "
-                    f"fetch={measured['fetchMiBPerSec']:7.1f} MiB/s | "
-                    f"p99={lat.get('p99_ms', 0.0):5.2f} ms | "
-                    f"peakRSS={resources['peak_rss_mib']:6.1f} MiB | "
-                    f"CPU={resources['cpu_total_s']:5.2f}s (push={push_cpu} fetch={fetch_cpu} s/GiB)"
-                    f"{cold_str} | integrity={'OK' if measured['integrityVerified'] else 'FAIL'}",
-                    flush=True,
-                )
-            finally:
-                if prewarm_worker is not None:
-                    stop_worker(prewarm_worker)
-                if worker is not None:
-                    stop_worker(worker)
-                stop_master(master_proc, control_port)
-                shutil.rmtree(run_dir, ignore_errors=True)
-
-    for kind in ("jvm", "rust"):
-        out[kind] = aggregate_trial_records(per_kind_trials[kind])
-
-    return out
-
-
-def run_replicated_scenario(
-    runtime_cp: str,
-    rust_bin: Path,
-    tmp_root: Path,
-    client_template: dict[str, Any],
-    base_worker_props: dict[str, str],
-    trials: int,
-    rust_tokio_threads: int | None,
-) -> dict[str, Any]:
-    print(
-        f"\n=== [6/6] Replicated Push Throughput & Tail Latency (2 Workers, {trials} interleaved trial{'s' if trials != 1 else ''}) ===",
-        flush=True,
-    )
-    scen_dir = tmp_root / "replicated_push"
-    scen_dir.mkdir(parents=True, exist_ok=True)
-    topo_specs: dict[str, list[tuple[str, str]]] = {
-        "jvm_to_jvm": [("jvm", "jvm-1"), ("jvm", "jvm-2")],
-        "rust_to_rust": [("rust", "rust-1"), ("rust", "rust-2")],
-        "mixed_interop": [("jvm", "jvm-worker"), ("rust", "rust-worker")],
-    }
-    out: dict[str, Any] = {
-        "trials": trials,
-        "rust_tokio_threads": rust_tokio_threads,
-        "workload": {
-            "mode": client_template["mode"],
-            "replicate": True,
-            "cold": client_template.get("cold"),
-            "warmup": client_template["warmup"],
-            "measure": client_template["measure"],
-        },
-        "topologies": {},
-    }
-
-    extra_props = dict(base_worker_props)
-    extra_props["celeborn.client.push.replicate.enabled"] = "true"
     per_topo_trials: dict[str, list[dict[str, Any]]] = {k: [] for k in topo_specs}
 
     for trial_idx in range(trials):
-        topo_order = (
-            ["jvm_to_jvm", "rust_to_rust", "mixed_interop"]
-            if trial_idx % 2 == 0
-            else ["rust_to_rust", "jvm_to_jvm", "mixed_interop"]
-        )
-        for topo_name in topo_order:
+        order = even_order if trial_idx % 2 == 0 else odd_order
+        for topo_name in order:
             specs = topo_specs[topo_name]
             run_dir = scen_dir / f"{topo_name}-t{trial_idx}"
             run_dir.mkdir(parents=True, exist_ok=True)
-            master_proc, master_port, control_port = start_master(runtime_cp, "HDD", run_dir)
+            master_proc, master_port, control_port = start_master(runtime_cp, storage_types, run_dir)
             prewarm_workers: list[dict[str, Any]] = []
             workers: list[dict[str, Any]] = []
             reg_times: dict[str, float] = {}
             try:
-                # Start 2 throwaway Rust workers to C2-warm BenchClient & BenchMaster before
-                # spawning the brand-new cold target workers.
                 prewarm_dir = run_dir / "prewarm"
                 prewarm_dir.mkdir(parents=True, exist_ok=True)
-                for idx in (1, 2):
-                    pw = spawn_worker(
-                        "rust",
-                        f"prewarm-{idx}",
-                        master_port,
-                        runtime_cp,
-                        rust_bin,
-                        prewarm_dir,
-                        extra_props=extra_props,
-                        rust_tokio_threads=rust_tokio_threads,
+                for idx in range(len(specs)):
+                    prewarm_workers.append(
+                        spawn_worker(
+                            "rust", f"prewarm-{idx + 1}", master_port, runtime_cp, rust_bin,
+                            prewarm_dir, extra_props=worker_props, rust_tokio_threads=rust_tokio_threads,
+                        )
                     )
-                    prewarm_workers.append(pw)
                 for pw in prewarm_workers:
                     wait_worker_registered(pw, control_port)
 
@@ -1338,17 +1095,12 @@ def run_replicated_scenario(
                     http_json(f"http://127.0.0.1:{control_port}/clear-workers", method="POST")
 
                     for kind, label in specs:
-                        w = spawn_worker(
-                            kind,
-                            label,
-                            master_port,
-                            runtime_cp,
-                            rust_bin,
-                            run_dir,
-                            extra_props=extra_props,
-                            rust_tokio_threads=rust_tokio_threads,
+                        workers.append(
+                            spawn_worker(
+                                kind, label, master_port, runtime_cp, rust_bin, run_dir,
+                                extra_props=worker_props, rust_tokio_threads=rust_tokio_threads,
+                            )
                         )
-                        workers.append(w)
                     reg_times = {
                         w["label"]: round(wait_worker_registered(w, control_port), 2)
                         for w in workers
@@ -1370,65 +1122,68 @@ def run_replicated_scenario(
                             labels[addr] = w["label"]
                     return mon, labels
 
-                cfg = dict(client_template)
-                cfg["masterPort"] = master_port
-                cfg["replicate"] = True
-                cfg["storageTypes"] = "HDD"
-                cfg["appId"] = f"bench-repl-{topo_name}-t{trial_idx}"
-                cfg["clientWarmup"] = dict(client_template["warmup"])
-                cfg["workerLabels"] = {}
-
+                cfg = {
+                    **client_template,
+                    "masterPort": master_port,
+                    "replicate": replicated,
+                    "storageTypes": storage_types,
+                    "appId": f"bench-{name}-{topo_name}-t{trial_idx}",
+                    "clientWarmup": dict(client_template["warmup"]),
+                    "workerLabels": {},
+                }
                 cold_measured, cold_resources, warmup, measured, resources = run_client_session(
-                    runtime_cp,
-                    cfg,
-                    None,
-                    run_dir,
-                    f"{topo_name}-t{trial_idx}",
+                    runtime_cp, cfg, run_dir, f"{name}-{topo_name}-t{trial_idx}",
                     on_client_warmup_done=_swap_to_cold_targets,
                 )
 
-                # Verify BOTH workers actually persisted replicated shuffle data on disk
-                disk_by_worker: dict[str, dict[str, int]] = {}
-                measured_iters = max(1, int(measured.get("iterations", 1)))
-                min_expected_disk = (
-                    int(measured["bytesPushed"]) // measured_iters
-                    if cfg.get("measure", {}).get("cleanupBetweenIterations")
-                    else int(measured["bytesPushed"])
-                )
-                for w in workers:
-                    b, f = directory_size_bytes(w["storage_dir"])
-                    disk_by_worker[w["label"]] = {"bytes": b, "files": f}
-                    if b < min_expected_disk:
-                        raise RuntimeError(
-                            f"Replication storage verification failed on {topo_name}/{w['label']}: "
-                            f"disk_bytes={b} < expected_per_iter={min_expected_disk}"
-                        )
-
-                if topo_name == "mixed_interop":
-                    placement = measured.get("partitionPlacement", {})
-                    by_target = measured.get("pushLatency", {}).get("by_target", {})
-                    if (
-                        "jvm_primary_to_rust_replica" not in by_target
-                        or "rust_primary_to_jvm_replica" not in by_target
-                    ):
-                        raise RuntimeError(
-                            f"Mixed interop did not exercise both directions! placement={placement} by_target={list(by_target.keys())}"
-                        )
-
-                per_topo_trials[topo_name].append(
-                    {
-                        "trial": trial_idx,
-                        "order_index": topo_order.index(topo_name),
+                record: dict[str, Any] = {
+                    "trial": trial_idx,
+                    "order_index": order.index(topo_name),
+                    "cold_measured": cold_measured,
+                    "cold_resources": cold_resources,
+                    "warmup": warmup,
+                    "measured": measured,
+                    "resources": resources,
+                }
+                if replicated:
+                    disk_by_worker: dict[str, dict[str, int]] = {}
+                    min_expected = int(measured["bytesPushed"]) // max(1, int(measured.get("iterations", 1)))
+                    for w in workers:
+                        b, f = directory_size_bytes(w["storage_dir"])
+                        disk_by_worker[w["label"]] = {"bytes": b, "files": f}
+                        if b < min_expected:
+                            raise RuntimeError(
+                                f"Replication storage verification failed on {topo_name}/{w['label']}: "
+                                f"disk_bytes={b} < expected_per_iter={min_expected}"
+                            )
+                    if topo_name == "mixed_interop":
+                        by_target = measured.get("pushLatency", {}).get("by_target", {})
+                        if (
+                            "jvm_primary_to_rust_replica" not in by_target
+                            or "rust_primary_to_jvm_replica" not in by_target
+                        ):
+                            raise RuntimeError(
+                                f"Mixed interop did not exercise both directions! by_target={list(by_target.keys())}"
+                            )
+                    record.update({
                         "register_ms": reg_times,
-                        "cold_measured": cold_measured,
-                        "cold_resources": cold_resources,
-                        "warmup": warmup,
-                        "measured": measured,
-                        "resources": resources,
                         "disk_by_worker": disk_by_worker,
                         "replica_disk_verified": True,
-                    }
-                )
+                    })
+                else:
+                    disk_bytes, disk_files = directory_size_bytes(workers[0]["storage_dir"])
+                    if assert_zero_disk and disk_bytes > 0:
+                        raise RuntimeError(
+                            f"Scenario {name} ({topo_name} trial {trial_idx + 1}) spilled {disk_bytes} bytes "
+                            f"({disk_files} files) to disk despite MEMORY tier assertion"
+                        )
+                    record.update({
+                        "register_ms": next(iter(reg_times.values())),
+                        "post_run_disk_bytes": disk_bytes,
+                        "post_run_disk_files": disk_files,
+                    })
+
+                per_topo_trials[topo_name].append(record)
                 lat = measured.get("pushLatency", {}).get("overall", {})
                 by_p = resources.get("by_phase", {})
                 push_cpu = by_p.get("push", {}).get("cpu_s_per_gib")
@@ -1438,15 +1193,16 @@ def run_replicated_scenario(
                     clat = cold_measured.get("pushLatency", {}).get("overall", {})
                     cold_str = (
                         f" | cold: push={cold_measured['pushMiBPerSec']:6.1f} "
+                        f"fetch={cold_measured['fetchMiBPerSec']:6.1f} "
                         f"p99={clat.get('p99_ms', 0.0):5.2f}ms"
                     )
+                tail_status = "replicaDisk=OK" if replicated else f"integrity={'OK' if measured['integrityVerified'] else 'FAIL'}"
                 print(
-                    f"  t{trial_idx + 1}/{trials} [{topo_name:13s}] warm: push={measured['pushMiBPerSec']:7.1f} MiB/s | "
-                    f"fetch={measured['fetchMiBPerSec']:7.1f} MiB/s | "
-                    f"p50={lat.get('p50_ms', 0.0):5.2f} ms p99={lat.get('p99_ms', 0.0):5.2f} ms | "
-                    f"peakRSS={resources['peak_rss_mib']:6.1f} MiB | "
+                    f"  t{trial_idx + 1}/{trials} [{topo_name:{13 if replicated else 4}s}] warm: "
+                    f"push={measured['pushMiBPerSec']:7.1f} MiB/s | fetch={measured['fetchMiBPerSec']:7.1f} MiB/s | "
+                    f"p99={lat.get('p99_ms', 0.0):5.2f} ms | peakRSS={resources['peak_rss_mib']:6.1f} MiB | "
                     f"CPU={resources['cpu_total_s']:5.2f}s (push={push_cpu} fetch={fetch_cpu} s/GiB)"
-                    f"{cold_str} | replicaDisk=OK",
+                    f"{cold_str} | {tail_status}",
                     flush=True,
                 )
                 if topo_name == "mixed_interop":
@@ -1458,16 +1214,29 @@ def run_replicated_scenario(
                             flush=True,
                         )
             finally:
-                for pw in prewarm_workers:
-                    stop_worker(pw)
-                for w in workers:
+                for w in (*prewarm_workers, *workers):
                     stop_worker(w)
                 stop_master(master_proc, control_port)
                 shutil.rmtree(run_dir, ignore_errors=True)
 
-    for topo_name in ("jvm_to_jvm", "rust_to_rust", "mixed_interop"):
-        out["topologies"][topo_name] = aggregate_trial_records(per_topo_trials[topo_name])
-
+    out: dict[str, Any] = {
+        "trials": trials,
+        "rust_tokio_threads": rust_tokio_threads,
+        "workload": {
+            "mode": client_template["mode"],
+            **({"replicate": True} if replicated else {}),
+            "cold": client_template.get("cold"),
+            "warmup": client_template["warmup"],
+            "measure": client_template["measure"],
+        },
+    }
+    if replicated:
+        out["topologies"] = {k: aggregate_trial_records(per_topo_trials[k]) for k in even_order}
+    else:
+        out["storage_types"] = storage_types
+        out["extra_worker_props"] = worker_props
+        for kind in ("jvm", "rust"):
+            out[kind] = aggregate_trial_records(per_topo_trials[kind])
     return out
 
 
@@ -1477,7 +1246,7 @@ def run_replicated_scenario(
 
 def cmd_out(cmd: list[str]) -> str:
     res = subprocess.run(cmd, capture_output=True, text=True)
-    return (res.stdout.strip() or res.stderr.strip())
+    return res.stdout.strip() or res.stderr.strip()
 
 
 def collect_environment(
@@ -1488,25 +1257,22 @@ def collect_environment(
     jvm_io_mode: str,
     trials: int,
 ) -> dict[str, Any]:
-    cpu_brand = cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"]) if platform.system() == "Darwin" else platform.processor()
+    is_mac = platform.system() == "Darwin"
+    cpu_brand = cmd_out(["sysctl", "-n", "machdep.cpu.brand_string"]) if is_mac else platform.processor()
     mem_bytes = (
         int(cmd_out(["sysctl", "-n", "hw.memsize"]))
-        if platform.system() == "Darwin"
+        if is_mac
         else os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     )
     os_ver = (
         f"macOS {cmd_out(['sw_vers', '-productVersion'])} ({cmd_out(['sw_vers', '-buildVersion'])})"
-        if platform.system() == "Darwin"
+        if is_mac
         else platform.platform()
     )
     java_ver = cmd_out(["java", "-version"]).splitlines()[0]
     rustc_ver = cmd_out(["rustc", "--version"])
-    # Exercise both executables once before cold-start timing so OS binary verification
-    # (e.g. macOS AMFI first-exec cache) does not skew only run 1 of a fresh build.
+    # Exercise binary once before cold-start timing so OS binary verification cache does not skew run 1.
     _ = cmd_out([str(rust_bin), "--help"])
-    rust_sha = cmd_out(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"])
-    celeborn_sha = cmd_out(["git", "-C", str(celeborn_source), "rev-parse", "HEAD"])
-
     return {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "os": os_ver,
@@ -1516,10 +1282,10 @@ def collect_environment(
         "memory_gib": round(mem_bytes / (1024 ** 3), 2),
         "java_version": java_ver,
         "rustc_version": rustc_ver,
-        "celeborn_worker_rs_git_sha": rust_sha,
+        "celeborn_worker_rs_git_sha": cmd_out(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]),
         "celeborn_worker_rs_binary": str(rust_bin),
         "celeborn_jvm_source": str(celeborn_source),
-        "celeborn_jvm_git_sha": celeborn_sha,
+        "celeborn_jvm_git_sha": cmd_out(["git", "-C", str(celeborn_source), "rev-parse", "HEAD"]),
         "celeborn_jvm_version": "0.7.0",
         "jvm_worker_flags": JVM_WORKER_FLAGS,
         "rust_worker_env": RUST_WORKER_ENV,
@@ -1540,9 +1306,7 @@ def fmt_ratio(num: float | None, den: float | None, suffix: str = "x") -> str:
 
 def fmt_med_iqr(stats: dict[str, Any], decimals: int = 1) -> str:
     med = stats["median"]
-    if stats.get("count", 1) <= 1:
-        return f"{med:.{decimals}f}"
-    return f"{med:.{decimals}f} (IQR {stats['iqr']:.{decimals}f})"
+    return f"{med:.{decimals}f}" if stats.get("count", 1) <= 1 else f"{med:.{decimals}f} (IQR {stats['iqr']:.{decimals}f})"
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -1564,16 +1328,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Apache Celeborn JVM commit:** `{env['celeborn_jvm_git_sha']}` (`v{env['celeborn_jvm_version']}`)",
         f"- **Thread / Transport / Metrics Parity:** `tokio_threads={env['tokio_threads_mode']}`, `jvm_io_mode={env['jvm_io_mode']}`, `celeborn.metrics.enabled={metrics_enabled}`, `trials={env['steady_state_trials']}` (alternating order)",
         "- **Driver:** Unchanged Apache Celeborn 0.7.0 JVM `Master`, `LifecycleManager`, and `ShuffleClientImpl` in isolated OS processes",
-        "- **Methodology Notes:** Both workers share identical `worker.properties`, 2 GiB direct/off-heap memory budgets (`-Xms512m -Xmx2g -XX:MaxDirectMemorySize=2g` + pooled Netty on JVM; `CELEBORN_WORKER_OFFHEAP_MEMORY=2g` on Rust), WARN-level logging, explicit C2-JIT warmup passes with warmup cleanup before timing, per-phase worker CPU accounting (`push` vs `fetch`), fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification. Note: single-host disk fetches primarily hit the warm OS page cache unless dataset size exceeds host RAM or caches are dropped.",
+        "- **Methodology Notes:** Both workers share identical `worker.properties`, 2 GiB direct/off-heap memory budgets (`-Xms512m -Xmx2g -XX:MaxDirectMemorySize=2g` + pooled Netty on JVM; `CELEBORN_WORKER_OFFHEAP_MEMORY=2g` on Rust), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, per-phase worker CPU accounting (`push` vs `fetch`), fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification. Note: single-host disk fetches primarily hit the warm OS page cache unless dataset size exceeds host RAM or caches are dropped.",
         "",
     ]
 
     if "cold_start" in b:
         cs = b["cold_start"]
-        jm = cs["jvm"]["startup_ms"]
-        rm = cs["rust"]["startup_ms"]
-        jr = cs["jvm"]["idle_rss_mib"]
-        rr = cs["rust"]["idle_rss_mib"]
+        jm, rm = cs["jvm"]["startup_ms"], cs["rust"]["startup_ms"]
+        jr, rr = cs["jvm"]["idle_rss_mib"], cs["rust"]["idle_rss_mib"]
         lines += [
             "## 1. Cold Start (Spawn -> Registered & Available on Master)",
             "",
@@ -1600,8 +1362,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         sc = b[key]
         jm, jr, js = sc["jvm"]["measured"], sc["jvm"]["resources"], sc["jvm"]["summary"]
         rm, rr, rs = sc["rust"]["measured"], sc["rust"]["resources"], sc["rust"]["summary"]
-        jcs = sc["jvm"].get("cold_summary")
-        rcs = sc["rust"].get("cold_summary")
+        jcs, rcs = sc["jvm"].get("cold_summary"), sc["rust"].get("cold_summary")
         vol_mib = jm["bytesPushed"] / (1024.0 * 1024.0)
         tokio_lbl = sc.get("rust_tokio_threads") or "auto"
         lines += [
@@ -1611,44 +1372,31 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"warm logical payload: `{vol_mib:.1f} MiB` pushed + `{vol_mib:.1f} MiB` fetched (`{vol_mib * 2:.1f} MiB` wire), "
             f"records verified: `{jm['recordsVerified']:,}` (JVM) / `{rm['recordsVerified']:,}` (Rust).",
             "",
+            "| Metric | JVM Cold | Rust Cold | Rust vs JVM (Cold) | JVM Warm | Rust Warm | Rust vs JVM (Warm) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         if jcs is not None and rcs is not None:
             lines += [
-                "### Unwarmed (Cold Start Traffic) vs C2-Warmed (Steady-State)",
-                "",
-                "| Metric | JVM Cold | Rust Cold | Rust vs JVM (Cold) | JVM Warm | Rust Warm | Rust vs JVM (Warm) |",
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
                 f"| Push Throughput (MiB/s) | {fmt_med_iqr(jcs['push_mib_per_sec'])} | {fmt_med_iqr(rcs['push_mib_per_sec'])} | {fmt_ratio(rcs['push_mib_per_sec']['median'], jcs['push_mib_per_sec']['median'])} | {fmt_med_iqr(js['push_mib_per_sec'])} | {fmt_med_iqr(rs['push_mib_per_sec'])} | {fmt_ratio(rs['push_mib_per_sec']['median'], js['push_mib_per_sec']['median'])} |",
                 f"| Fetch Throughput (MiB/s) | {fmt_med_iqr(jcs['fetch_mib_per_sec'])} | {fmt_med_iqr(rcs['fetch_mib_per_sec'])} | {fmt_ratio(rcs['fetch_mib_per_sec']['median'], jcs['fetch_mib_per_sec']['median'])} | {fmt_med_iqr(js['fetch_mib_per_sec'])} | {fmt_med_iqr(rs['fetch_mib_per_sec'])} | {fmt_ratio(rs['fetch_mib_per_sec']['median'], js['fetch_mib_per_sec']['median'])} |",
                 f"| End-to-End Wire (MiB/s) | {fmt_med_iqr(jcs['end_to_end_mib_per_sec'])} | {fmt_med_iqr(rcs['end_to_end_mib_per_sec'])} | {fmt_ratio(rcs['end_to_end_mib_per_sec']['median'], jcs['end_to_end_mib_per_sec']['median'])} | {fmt_med_iqr(js['end_to_end_mib_per_sec'])} | {fmt_med_iqr(rs['end_to_end_mib_per_sec'])} | {fmt_ratio(rs['end_to_end_mib_per_sec']['median'], js['end_to_end_mib_per_sec']['median'])} |",
-                f"| Push Latency p50 / p99 (ms) | {jcs['p50_ms']['median']:.2f} / {jcs['p99_ms']['median']:.2f} | {rcs['p50_ms']['median']:.2f} / {rcs['p99_ms']['median']:.2f} | - | {js['p50_ms']['median']:.2f} / {js['p99_ms']['median']:.2f} | {rs['p50_ms']['median']:.2f} / {rs['p99_ms']['median']:.2f} | - |",
+                f"| Commit Time (s) | {jcs['commit_seconds']['median']:.3f} | {rcs['commit_seconds']['median']:.3f} | - | {js['commit_seconds']['median']:.3f} | {rs['commit_seconds']['median']:.3f} | - |",
+                f"| Push Latency p50 / p95 / p99 (ms) | {jcs['p50_ms']['median']:.2f} / {jcs['p95_ms']['median']:.2f} / {jcs['p99_ms']['median']:.2f} | {rcs['p50_ms']['median']:.2f} / {rcs['p95_ms']['median']:.2f} / {rcs['p99_ms']['median']:.2f} | - | {js['p50_ms']['median']:.2f} / {js['p95_ms']['median']:.2f} / {js['p99_ms']['median']:.2f} | {rs['p50_ms']['median']:.2f} / {rs['p95_ms']['median']:.2f} / {rs['p99_ms']['median']:.2f} | - |",
                 f"| Push Phase CPU (CPU-s/GiB) | {jcs['push_cpu_s_per_gib']['median']:.3f} | {rcs['push_cpu_s_per_gib']['median']:.3f} | {fmt_ratio(jcs['push_cpu_s_per_gib']['median'], rcs['push_cpu_s_per_gib']['median'])} less | {js['push_cpu_s_per_gib']['median']:.3f} | {rs['push_cpu_s_per_gib']['median']:.3f} | {fmt_ratio(js['push_cpu_s_per_gib']['median'], rs['push_cpu_s_per_gib']['median'])} less |",
                 f"| Fetch Phase CPU (CPU-s/GiB) | {jcs['fetch_cpu_s_per_gib']['median']:.3f} | {rcs['fetch_cpu_s_per_gib']['median']:.3f} | {fmt_ratio(jcs['fetch_cpu_s_per_gib']['median'], rcs['fetch_cpu_s_per_gib']['median'])} less | {js['fetch_cpu_s_per_gib']['median']:.3f} | {rs['fetch_cpu_s_per_gib']['median']:.3f} | {fmt_ratio(js['fetch_cpu_s_per_gib']['median'], rs['fetch_cpu_s_per_gib']['median'])} less |",
+                f"| Total CPU Efficiency (CPU-s/GiB wire) | {jcs['cpu_s_per_gib_wire']['median']:.3f} | {rcs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(jcs['cpu_s_per_gib_wire']['median'], rcs['cpu_s_per_gib_wire']['median'])} less | {js['cpu_s_per_gib_wire']['median']:.3f} | {rs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} less |",
                 f"| Peak RSS (MiB) | {fmt_med_iqr(jcs['peak_rss_mib'])} | {fmt_med_iqr(rcs['peak_rss_mib'])} | {fmt_ratio(jcs['peak_rss_mib']['median'], rcs['peak_rss_mib']['median'])} lower | {fmt_med_iqr(js['peak_rss_mib'])} | {fmt_med_iqr(rs['peak_rss_mib'])} | {fmt_ratio(js['peak_rss_mib']['median'], rs['peak_rss_mib']['median'])} lower |",
+                f"| Peak Phys Footprint (MiB) | {jcs['peak_phys_footprint_mib']['median']:.1f} | {rcs['peak_phys_footprint_mib']['median']:.1f} | {fmt_ratio(jcs['peak_phys_footprint_mib']['median'], rcs['peak_phys_footprint_mib']['median'])} lower | {js['peak_phys_footprint_mib']['median']:.1f} | {rs['peak_phys_footprint_mib']['median']:.1f} | {fmt_ratio(js['peak_phys_footprint_mib']['median'], rs['peak_phys_footprint_mib']['median'])} lower |",
+                "",
+                f"- **Warm Steady-State Details:** Idle RSS `{js['idle_rss_mib']['median']:.1f}` vs `{rs['idle_rss_mib']['median']:.1f} MiB` | "
+                f"Median RSS `{js['steady_median_rss_mib']['median']:.1f}` vs `{rs['steady_median_rss_mib']['median']:.1f} MiB` | "
+                f"Worker CPU `{js['cpu_total_s']['median']:.3f}s` (`{jr['cpu_user_s']:.2f}u+{jr['cpu_sys_s']:.2f}s`) vs "
+                f"`{rs['cpu_total_s']['median']:.3f}s` (`{rr['cpu_user_s']:.2f}u+{rr['cpu_sys_s']:.2f}s`) | "
+                f"Client CRC fill/verify `{jm.get('clientFillCpuSeconds', 0.0):.2f}s/{jm.get('clientVerifyCpuSeconds', 0.0):.2f}s` (JVM) vs "
+                f"`{rm.get('clientFillCpuSeconds', 0.0):.2f}s/{rm.get('clientVerifyCpuSeconds', 0.0):.2f}s` (Rust) | "
+                f"Integrity `{'PASS' if jm['integrityVerified'] and rm['integrityVerified'] else 'FAIL'}`",
                 "",
             ]
-        lines += [
-            "### Detailed C2-Warmed Steady-State Metrics",
-            "",
-            "| Metric | JVM Worker (0.7.0) | Rust Worker (`--release`) | Rust vs JVM |",
-            "| --- | ---: | ---: | ---: |",
-            f"| Push Throughput (MiB/s) | {fmt_med_iqr(js['push_mib_per_sec'])} | {fmt_med_iqr(rs['push_mib_per_sec'])} | {fmt_ratio(rs['push_mib_per_sec']['median'], js['push_mib_per_sec']['median'])} |",
-            f"| Commit Time (s) | {js['commit_seconds']['median']:.3f} | {rs['commit_seconds']['median']:.3f} | - |",
-            f"| Fetch Throughput (MiB/s) | {fmt_med_iqr(js['fetch_mib_per_sec'])} | {fmt_med_iqr(rs['fetch_mib_per_sec'])} | {fmt_ratio(rs['fetch_mib_per_sec']['median'], js['fetch_mib_per_sec']['median'])} |",
-            f"| End-to-End Wire Throughput (MiB/s) | {fmt_med_iqr(js['end_to_end_mib_per_sec'])} | {fmt_med_iqr(rs['end_to_end_mib_per_sec'])} | {fmt_ratio(rs['end_to_end_mib_per_sec']['median'], js['end_to_end_mib_per_sec']['median'])} |",
-            f"| Push RPC Latency p50 / p95 / p99 (ms) | {js['p50_ms']['median']:.2f} / {js['p95_ms']['median']:.2f} / {js['p99_ms']['median']:.2f} | {rs['p50_ms']['median']:.2f} / {rs['p95_ms']['median']:.2f} / {rs['p99_ms']['median']:.2f} | - |",
-            f"| Idle RSS (MiB) | {js['idle_rss_mib']['median']:.1f} | {rs['idle_rss_mib']['median']:.1f} | {fmt_ratio(js['idle_rss_mib']['median'], rs['idle_rss_mib']['median'])} lower |",
-            f"| Steady-State Median RSS (MiB) | {js['steady_median_rss_mib']['median']:.1f} | {rs['steady_median_rss_mib']['median']:.1f} | {fmt_ratio(js['steady_median_rss_mib']['median'], rs['steady_median_rss_mib']['median'])} lower |",
-            f"| Peak RSS (MiB) | {fmt_med_iqr(js['peak_rss_mib'])} | {fmt_med_iqr(rs['peak_rss_mib'])} | {fmt_ratio(js['peak_rss_mib']['median'], rs['peak_rss_mib']['median'])} lower |",
-            f"| Peak Mach Phys Footprint (MiB) | {js['peak_phys_footprint_mib']['median']:.1f} | {rs['peak_phys_footprint_mib']['median']:.1f} | {fmt_ratio(js['peak_phys_footprint_mib']['median'], rs['peak_phys_footprint_mib']['median'])} lower |",
-            f"| Worker CPU Total (s, median) | {js['cpu_total_s']['median']:.3f} ({jr['cpu_user_s']:.2f}u+{jr['cpu_sys_s']:.2f}s) | {rs['cpu_total_s']['median']:.3f} ({rr['cpu_user_s']:.2f}u+{rr['cpu_sys_s']:.2f}s) | {fmt_ratio(js['cpu_total_s']['median'], rs['cpu_total_s']['median'])} less CPU |",
-            f"| Push Phase CPU (CPU-s / GiB pushed) | {js['push_cpu_s_per_gib']['median']:.3f} | {rs['push_cpu_s_per_gib']['median']:.3f} | {fmt_ratio(js['push_cpu_s_per_gib']['median'], rs['push_cpu_s_per_gib']['median'])} more efficient |",
-            f"| Fetch Phase CPU (CPU-s / GiB fetched) | {js['fetch_cpu_s_per_gib']['median']:.3f} | {rs['fetch_cpu_s_per_gib']['median']:.3f} | {fmt_ratio(js['fetch_cpu_s_per_gib']['median'], rs['fetch_cpu_s_per_gib']['median'])} more efficient |",
-            f"| Total CPU Efficiency (CPU-s / GiB wire) | {js['cpu_s_per_gib_wire']['median']:.3f} | {rs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} more efficient |",
-            f"| Client CRC Overhead (fill / verify CPU-s) | {jm.get('clientFillCpuSeconds', 0.0):.2f} / {jm.get('clientVerifyCpuSeconds', 0.0):.2f} | {rm.get('clientFillCpuSeconds', 0.0):.2f} / {rm.get('clientVerifyCpuSeconds', 0.0):.2f} | - |",
-            f"| Data Integrity (CRC32 + BitSet) | {'PASS' if jm['integrityVerified'] else 'FAIL'} | {'PASS' if rm['integrityVerified'] else 'FAIL'} | - |",
-            "",
-        ]
 
     if "replicated_push" in b:
         rep_sec = b["replicated_push"]
@@ -1662,41 +1410,34 @@ def render_markdown(report: dict[str, Any]) -> str:
             "| Topology | Phase | Push (MiB/s) | Fetch (MiB/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Peak RSS (MiB, 2w) | Push CPU-s/GiB | Fetch CPU-s/GiB | Replica Disk |",
             "| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
         ]
-        for topo in ["jvm_to_jvm", "rust_to_rust", "mixed_interop"]:
+        for topo in ("jvm_to_jvm", "rust_to_rust", "mixed_interop"):
             if topo not in rep:
                 continue
             t = rep[topo]
-            m = t["measured"]
-            cs = t.get("cold_summary")
-            if cs is not None:
+            status = "PASS" if t["replica_disk_verified"] and t["measured"]["integrityVerified"] else "FAIL"
+            for phase_label, stats_key in (("cold", "cold_summary"), ("warm", "summary")):
+                s = t.get(stats_key)
+                if s is None:
+                    continue
                 lines.append(
-                    f"| `{topo}` | cold | {fmt_med_iqr(cs['push_mib_per_sec'])} | {fmt_med_iqr(cs['fetch_mib_per_sec'])} | "
-                    f"{cs['p50_ms']['median']:.2f} | {cs['p95_ms']['median']:.2f} | {cs['p99_ms']['median']:.2f} | {cs['p99_9_ms']['median']:.2f} | "
-                    f"{cs['peak_rss_mib']['median']:.1f} | {cs['push_cpu_s_per_gib']['median']:.3f} | {cs['fetch_cpu_s_per_gib']['median']:.3f} | "
-                    f"{'PASS' if t['replica_disk_verified'] and m['integrityVerified'] else 'FAIL'} |"
+                    f"| `{topo}` | {phase_label} | {fmt_med_iqr(s['push_mib_per_sec'])} | {fmt_med_iqr(s['fetch_mib_per_sec'])} | "
+                    f"{s['p50_ms']['median']:.2f} | {s['p95_ms']['median']:.2f} | {s['p99_ms']['median']:.2f} | {s['p99_9_ms']['median']:.2f} | "
+                    f"{s['peak_rss_mib']['median']:.1f} | {s['push_cpu_s_per_gib']['median']:.3f} | {s['fetch_cpu_s_per_gib']['median']:.3f} | {status} |"
                 )
-            s = t["summary"]
-            lines.append(
-                f"| `{topo}` | warm | {fmt_med_iqr(s['push_mib_per_sec'])} | {fmt_med_iqr(s['fetch_mib_per_sec'])} | "
-                f"{s['p50_ms']['median']:.2f} | {s['p95_ms']['median']:.2f} | {s['p99_ms']['median']:.2f} | {s['p99_9_ms']['median']:.2f} | "
-                f"{s['peak_rss_mib']['median']:.1f} | {s['push_cpu_s_per_gib']['median']:.3f} | {s['fetch_cpu_s_per_gib']['median']:.3f} | "
-                f"{'PASS' if t['replica_disk_verified'] and m['integrityVerified'] else 'FAIL'} |"
-            )
         if "mixed_interop" in rep:
-            mi = rep["mixed_interop"]["measured"]
-            by_t = mi["pushLatency"]["by_target"]
+            by_t = rep["mixed_interop"]["measured"]["pushLatency"]["by_target"]
             lines += [
                 "",
                 "### Mixed Interop Per-Direction Breakdown (`JVM <-> Rust`)",
                 "",
                 "| Direction | RPCs | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Max (ms) |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                *[
+                    f"| `{d}` | {dl['count']:,} | {dl['p50_ms']:.2f} | {dl['p95_ms']:.2f} | "
+                    f"{dl['p99_ms']:.2f} | {dl['p99_9_ms']:.2f} | {dl['max_ms']:.2f} |"
+                    for d, dl in by_t.items()
+                ],
             ]
-            for direction, dlat in by_t.items():
-                lines.append(
-                    f"| `{direction}` | {dlat['count']:,} | {dlat['p50_ms']:.2f} | {dlat['p95_ms']:.2f} | "
-                    f"{dlat['p99_ms']:.2f} | {dlat['p99_9_ms']:.2f} | {dlat['max_ms']:.2f} |"
-                )
         lines.append("")
 
     lines += [
@@ -1722,449 +1463,219 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Main Entrypoint
+# Workload Definitions & Main Entrypoint
 # ---------------------------------------------------------------------------
+
+def _reduce_cfg(
+    io_mode: str,
+    *,
+    max_in_flight: int,
+    conns: int,
+    io_threads: int,
+    partitions: int,
+    mappers: int,
+    reducers: int,
+    cold: dict[str, Any],
+    warmup: dict[str, Any],
+    measure: dict[str, Any],
+    replicate: bool = False,
+    push_api: str | None = None,
+    push_buffer_max_size: str | None = None,
+) -> dict[str, Any]:
+    shared = {"numPartitions": partitions, "numMappers": mappers, "numReducers": reducers}
+    if push_api is not None:
+        shared["pushApi"] = push_api
+    cfg: dict[str, Any] = {
+        "mode": "reduce",
+        "replicate": replicate,
+        "ioMode": io_mode,
+        "maxInFlightPerWorker": max_in_flight,
+        "connectionsPerPeer": conns,
+        "clientIoThreads": io_threads,
+        "cold": {**shared, **cold},
+        "warmup": {**shared, **warmup},
+        "measure": {**shared, **measure},
+    }
+    if push_buffer_max_size is not None:
+        cfg["pushBufferMaxSize"] = push_buffer_max_size
+    return cfg
+
+
+def _map_cfg(
+    io_mode: str,
+    *,
+    max_in_flight: int,
+    conns: int,
+    io_threads: int,
+    partitions: int,
+    concurrency: int,
+    initial_credit: int,
+    cold: dict[str, Any],
+    warmup: dict[str, Any],
+    measure: dict[str, Any],
+) -> dict[str, Any]:
+    shared = {
+        "numMapPartitions": partitions,
+        "recordSize": 32752,
+        "concurrency": concurrency,
+        "maxInFlightPerPartition": 16,
+        "initialCredit": initial_credit,
+    }
+    return {
+        "mode": "map_partition",
+        "replicate": False,
+        "ioMode": io_mode,
+        "maxInFlightPerWorker": max_in_flight,
+        "connectionsPerPeer": conns,
+        "clientIoThreads": io_threads,
+        "cold": {**shared, **cold},
+        "warmup": {**shared, **warmup},
+        "measure": {**shared, **measure},
+    }
+
 
 def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
     if smoke:
         return {
             "cold_start_runs": 2,
             "default_trials": 1,
-            "reduce_memory": {
-                "mode": "reduce",
-                "replicate": False,
-                "ioMode": io_mode,
-                "maxInFlightPerWorker": 32,
-                "connectionsPerPeer": 2,
-                "clientIoThreads": 2,
-                "cold": {
-                    "numPartitions": 2,
-                    "numMappers": 2,
-                    "numReducers": 2,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "warmup": {
-                    "numPartitions": 2,
-                    "numMappers": 2,
-                    "numReducers": 2,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 16384,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "measure": {
-                    "numPartitions": 2,
-                    "numMappers": 2,
-                    "numReducers": 2,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-            },
-            "reduce_disk": {
-                "mode": "reduce",
-                "replicate": False,
-                "ioMode": io_mode,
-                "maxInFlightPerWorker": 64,
-                "connectionsPerPeer": 4,
-                "clientIoThreads": 4,
-                "cold": {
-                    "numPartitions": 4,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "warmup": {
-                    "numPartitions": 4,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 8,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "measure": {
-                    "numPartitions": 4,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-            },
-            "reduce_merged": {
-                "mode": "reduce",
-                "replicate": False,
-                "ioMode": io_mode,
-                "pushBufferMaxSize": "64K",
-                "maxInFlightPerWorker": 64,
-                "connectionsPerPeer": 4,
-                "clientIoThreads": 4,
-                "cold": {
-                    "pushApi": "merge",
-                    "numPartitions": 8,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 32,
-                    "recordSize": 8192,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "warmup": {
-                    "pushApi": "merge",
-                    "numPartitions": 8,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 8192,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "measure": {
-                    "pushApi": "merge",
-                    "numPartitions": 8,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 32,
-                    "recordSize": 8192,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-            },
-            "map_partition": {
-                "mode": "map_partition",
-                "replicate": False,
-                "ioMode": io_mode,
-                "maxInFlightPerWorker": 32,
-                "connectionsPerPeer": 2,
-                "clientIoThreads": 2,
-                "cold": {
-                    "numMapPartitions": 2,
-                    "recordsPerPartition": 64,
-                    "recordSize": 32752,
-                    "concurrency": 2,
-                    "maxInFlightPerPartition": 16,
-                    "initialCredit": 64,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "warmup": {
-                    "numMapPartitions": 2,
-                    "recordsPerPartition": 32,
-                    "recordSize": 32752,
-                    "concurrency": 2,
-                    "maxInFlightPerPartition": 16,
-                    "initialCredit": 64,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "measure": {
-                    "numMapPartitions": 2,
-                    "recordsPerPartition": 64,
-                    "recordSize": 32752,
-                    "concurrency": 2,
-                    "maxInFlightPerPartition": 16,
-                    "initialCredit": 64,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-            },
-            "replicated_push": {
-                "mode": "reduce",
-                "replicate": True,
-                "ioMode": io_mode,
-                "maxInFlightPerWorker": 64,
-                "connectionsPerPeer": 4,
-                "clientIoThreads": 4,
-                "cold": {
-                    "numPartitions": 4,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "warmup": {
-                    "numPartitions": 4,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 8,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-                "measure": {
-                    "numPartitions": 4,
-                    "numMappers": 4,
-                    "numReducers": 4,
-                    "recordsPerMapperPerPartition": 16,
-                    "recordSize": 65536,
-                    "iterations": 1,
-                    "cleanupBetweenIterations": True,
-                },
-            },
+            "reduce_memory": _reduce_cfg(
+                io_mode, max_in_flight=32, conns=2, io_threads=2, partitions=2, mappers=2, reducers=2,
+                cold={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+                warmup={"recordsPerMapperPerPartition": 16, "recordSize": 16384, "iterations": 1},
+                measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+            ),
+            "reduce_disk": _reduce_cfg(
+                io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=4, mappers=4, reducers=4,
+                cold={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+                warmup={"recordsPerMapperPerPartition": 8, "recordSize": 65536, "iterations": 1},
+                measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+            ),
+            "reduce_merged": _reduce_cfg(
+                io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=8, mappers=4, reducers=4,
+                push_api="merge", push_buffer_max_size="64K",
+                cold={"recordsPerMapperPerPartition": 32, "recordSize": 8192, "iterations": 1},
+                warmup={"recordsPerMapperPerPartition": 16, "recordSize": 8192, "iterations": 1},
+                measure={"recordsPerMapperPerPartition": 32, "recordSize": 8192, "iterations": 1},
+            ),
+            "map_partition": _map_cfg(
+                io_mode, max_in_flight=32, conns=2, io_threads=2, partitions=2, concurrency=2, initial_credit=64,
+                cold={"recordsPerPartition": 64, "iterations": 1},
+                warmup={"recordsPerPartition": 32, "iterations": 1},
+                measure={"recordsPerPartition": 64, "iterations": 1},
+            ),
+            "replicated_push": _reduce_cfg(
+                io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=4, mappers=4, reducers=4,
+                replicate=True,
+                cold={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+                warmup={"recordsPerMapperPerPartition": 8, "recordSize": 65536, "iterations": 1},
+                measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+            ),
         }
 
-    # Full benchmark suite: each scenario measures BOTH cold (unwarmed) traffic right after
-    # startup and C2-warmed steady-state traffic after 12k-24.5k warmup RPCs.
+    # Full suite: cold (unwarmed) pass + 12k-24.5k RPC C2 warmup + steady-state pass.
+    # reduce_memory total volume: cold (64 MiB) + 16 KiB warmup (256 MiB, 16,384 RPCs) + measure (320 MiB)
+    # = 640 MiB < 716 MiB (0.35 * 2 GiB), keeping 0 disk spill under the 120s heartbeat timeout.
     return {
         "cold_start_runs": 7,
         "default_trials": 3,
-        "reduce_memory": {
-            "mode": "reduce",
-            "replicate": False,
-            "ioMode": io_mode,
-            "maxInFlightPerWorker": 64,
-            "connectionsPerPeer": 4,
-            "clientIoThreads": 4,
-            "cold": {
-                # 1 iter * 64 MiB (1,024 RPCs) immediately on freshly started worker
-                "numPartitions": 8,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 16,
-                "recordSize": 65536,
-                "iterations": 1,
-                "cleanupBetweenIterations": True,
-            },
-            "warmup": {
-                # 8 partitions * 8 mappers * 64 * 16 KiB = 64 MiB/iter * 4 iters = 16,384 RPCs = 256 MiB
-                # Total across cold (64 MiB) + warmup (256 MiB) + measure (320 MiB) = 640 MiB < 716 MiB (0.35 * 2 GiB),
-                # ensuring 0 disk spill deterministically under production 120s heartbeat timeout.
-                "numPartitions": 8,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 64,
-                "recordSize": 16384,
-                "iterations": 4,
-                "cleanupBetweenIterations": True,
-            },
-            "measure": {
-                # 8 partitions * 8 mappers * 16 * 64 KiB = 64 MiB/iter * 5 iters = 320 MiB logical (640 MiB wire)
-                "numPartitions": 8,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 16,
-                "recordSize": 65536,
-                "iterations": 5,
-                "cleanupBetweenIterations": True,
-            },
-        },
-        "reduce_disk": {
-            "mode": "reduce",
-            "replicate": False,
-            "ioMode": io_mode,
-            "maxInFlightPerWorker": 64,
-            "connectionsPerPeer": 4,
-            "clientIoThreads": 4,
-            "cold": {
-                # 1 iter * 512 MiB (8,192 RPCs) immediately on freshly started worker
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 64,
-                "recordSize": 65536,
-                "iterations": 1,
-                "cleanupBetweenIterations": True,
-            },
-            "warmup": {
-                # 16 partitions * 8 mappers * 64 * 64 KiB = 512 MiB/iter * 2 iters = 16,384 RPCs C2 JIT warmup
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 64,
-                "recordSize": 65536,
-                "iterations": 2,
-                "cleanupBetweenIterations": True,
-            },
-            "measure": {
-                # 16 partitions * 8 mappers * 128 * 64 KiB = 1024 MiB (1 GiB)/iter * 3 iters = 3 GiB logical (6 GiB wire)
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 128,
-                "recordSize": 65536,
-                "iterations": 3,
-                "cleanupBetweenIterations": True,
-            },
-        },
-        "reduce_merged": {
-            "mode": "reduce",
-            "replicate": False,
-            "ioMode": io_mode,
-            "pushBufferMaxSize": "64K",
-            "maxInFlightPerWorker": 64,
-            "connectionsPerPeer": 4,
-            "clientIoThreads": 4,
-            "cold": {
-                # 1 iter * 256 MiB batched via mergeData on freshly started worker
-                "pushApi": "merge",
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 256,
-                "recordSize": 8192,
-                "iterations": 1,
-                "cleanupBetweenIterations": True,
-            },
-            "warmup": {
-                # 16 partitions * 8 mappers * 256 * 8 KiB = 256 MiB/iter * 3 iters = 768 MiB batched into ~12,288 PushMergedData RPCs
-                "pushApi": "merge",
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 256,
-                "recordSize": 8192,
-                "iterations": 3,
-                "cleanupBetweenIterations": True,
-            },
-            "measure": {
-                # 16 partitions * 8 mappers * 512 * 8 KiB = 512 MiB/iter * 3 iters = 1.5 GiB logical (3 GiB wire)
-                "pushApi": "merge",
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 512,
-                "recordSize": 8192,
-                "iterations": 3,
-                "cleanupBetweenIterations": True,
-            },
-        },
-        "map_partition": {
-            "mode": "map_partition",
-            "replicate": False,
-            "ioMode": io_mode,
-            "maxInFlightPerWorker": 64,
-            "connectionsPerPeer": 4,
-            "clientIoThreads": 4,
-            "cold": {
-                # 1 iter * 256 MiB (8,192 RPCs) immediately on freshly started worker
-                "numMapPartitions": 8,
-                "recordsPerPartition": 1024,
-                "recordSize": 32752,
-                "concurrency": 4,
-                "maxInFlightPerPartition": 16,
-                "initialCredit": 128,
-                "iterations": 1,
-                "cleanupBetweenIterations": True,
-            },
-            "warmup": {
-                # 8 partitions * 1024 * 32 KiB ~= 256 MiB/iter * 3 iters = 24,576 RPCs C2 JIT warmup
-                "numMapPartitions": 8,
-                "recordsPerPartition": 1024,
-                "recordSize": 32752,
-                "concurrency": 4,
-                "maxInFlightPerPartition": 16,
-                "initialCredit": 128,
-                "iterations": 3,
-                "cleanupBetweenIterations": True,
-            },
-            "measure": {
-                # 8 partitions * 1024 * 32 KiB ~= 256 MiB/iter * 3 iters = 768 MiB pushed + 768 MiB fetched
-                "numMapPartitions": 8,
-                "recordsPerPartition": 1024,
-                "recordSize": 32752,
-                "concurrency": 4,
-                "maxInFlightPerPartition": 16,
-                "initialCredit": 128,
-                "iterations": 3,
-                "cleanupBetweenIterations": True,
-            },
-        },
-        "replicated_push": {
-            "mode": "reduce",
-            "replicate": True,
-            "ioMode": io_mode,
-            "maxInFlightPerWorker": 64,
-            "connectionsPerPeer": 4,
-            "clientIoThreads": 4,
-            "cold": {
-                # 1 iter * 512 MiB logical (1,024 MiB replicated) immediately on freshly started workers
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 64,
-                "recordSize": 65536,
-                "iterations": 1,
-                "cleanupBetweenIterations": True,
-            },
-            "warmup": {
-                # 16 partitions * 8 mappers * 64 * 64 KiB = 512 MiB/iter * 2 iters = 16,384 RPCs C2 JIT warmup
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 64,
-                "recordSize": 65536,
-                "iterations": 2,
-                "cleanupBetweenIterations": True,
-            },
-            "measure": {
-                # 16 partitions * 8 mappers * 128 * 64 KiB = 1024 MiB/iter * 2 iters = 2048 MiB logical (4096 MiB replicated, 32,768 RPCs)
-                "numPartitions": 16,
-                "numMappers": 8,
-                "numReducers": 8,
-                "recordsPerMapperPerPartition": 128,
-                "recordSize": 65536,
-                "iterations": 2,
-                "cleanupBetweenIterations": True,
-            },
-        },
+        "reduce_memory": _reduce_cfg(
+            io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=8, mappers=8, reducers=8,
+            cold={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
+            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 16384, "iterations": 4},
+            measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 5},
+        ),
+        "reduce_disk": _reduce_cfg(
+            io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=16, mappers=8, reducers=8,
+            cold={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 1},
+            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 2},
+            measure={"recordsPerMapperPerPartition": 128, "recordSize": 65536, "iterations": 3},
+        ),
+        "reduce_merged": _reduce_cfg(
+            io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=16, mappers=8, reducers=8,
+            push_api="merge", push_buffer_max_size="64K",
+            cold={"recordsPerMapperPerPartition": 256, "recordSize": 8192, "iterations": 1},
+            warmup={"recordsPerMapperPerPartition": 256, "recordSize": 8192, "iterations": 3},
+            measure={"recordsPerMapperPerPartition": 512, "recordSize": 8192, "iterations": 3},
+        ),
+        "map_partition": _map_cfg(
+            io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=8, concurrency=4, initial_credit=128,
+            cold={"recordsPerPartition": 1024, "iterations": 1},
+            warmup={"recordsPerPartition": 1024, "iterations": 3},
+            measure={"recordsPerPartition": 1024, "iterations": 3},
+        ),
+        "replicated_push": _reduce_cfg(
+            io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=16, mappers=8, reducers=8,
+            replicate=True,
+            cold={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 1},
+            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 2},
+            measure={"recordsPerMapperPerPartition": 128, "recordSize": 65536, "iterations": 2},
+        ),
     }
 
 
+SCENARIO_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "reduce_memory",
+        "title": "[2/6] Single-Worker Reduce Shuffle (In-Memory Tier: MEMORY,HDD)",
+        "storage_types": "MEMORY,HDD",
+        "extra_props": {
+            "celeborn.storage.availableTypes": "MEMORY,HDD",
+            "celeborn.worker.storage.createFilePolicy": "MEMORY,HDD",
+            "celeborn.worker.storage.evictFilePolicy": "MEMORY,HDD",
+            "celeborn.worker.memoryFileStorage.maxFileSize": "64m",
+            "celeborn.worker.directMemoryRatioForMemoryFileStorage": "0.35",
+        },
+        "assert_zero_disk": True,
+    },
+    {
+        "name": "reduce_disk",
+        "title": "[3/6] Single-Worker Reduce Shuffle (pushData, Local Disk + Warm Page-Cache Fetch)",
+        "storage_types": "HDD",
+        "extra_props": {"celeborn.storage.availableTypes": "HDD"},
+    },
+    {
+        "name": "reduce_merged",
+        "title": "[4/6] Single-Worker Reduce Shuffle (mergeData / PushMergedData, Local Disk)",
+        "storage_types": "HDD",
+        "extra_props": {"celeborn.storage.availableTypes": "HDD"},
+    },
+    {
+        "name": "map_partition",
+        "title": "[5/6] Single-Worker Map Partition (Push + Commit + Credit-Stream Fetch)",
+        "storage_types": "HDD",
+        "extra_props": {
+            "celeborn.storage.availableTypes": "HDD",
+            "celeborn.worker.memory.readBuffer.size": "32k",
+        },
+    },
+    {
+        "name": "replicated_push",
+        "title": "[6/6] Replicated Push Throughput & Tail Latency (2 Workers)",
+        "storage_types": "HDD",
+        "extra_props": {"celeborn.client.push.replicate.enabled": "true"},
+        "replicated": True,
+    },
+]
+
+
 def main() -> int:
-    all_scenarios = [
-        "cold_start",
-        "reduce_memory",
-        "reduce_disk",
-        "reduce_merged",
-        "map_partition",
-        "replicated_push",
-    ]
+    all_scenarios = ["cold_start", *(s["name"] for s in SCENARIO_SPECS)]
     parser = argparse.ArgumentParser(
         description="Apples-to-apples performance benchmarks for celeborn-worker-rs vs Celeborn 0.7.0 JVM Worker"
     )
     parser.add_argument("--smoke", action="store_true", help="Run fast small-volume end-to-end verification")
+    parser.add_argument("--scenarios", nargs="+", choices=all_scenarios, default=all_scenarios)
+    parser.add_argument("--trials", type=int, default=None, help="Interleaved trials per scenario (default: 3 full, 1 smoke)")
     parser.add_argument(
-        "--scenarios",
-        nargs="+",
-        choices=all_scenarios,
-        default=all_scenarios,
-        help="Subset of scenarios to execute",
+        "--tokio-threads", type=str, default="match",
+        help="Rust TOKIO_WORKER_THREADS policy: 'match' (4 single / 8 replicated), 'auto' (all CPUs), or explicit int",
     )
     parser.add_argument(
-        "--trials",
-        type=int,
-        default=None,
-        help="Number of interleaved trials per steady-state scenario (default: 3 full, 1 smoke)",
-    )
-    parser.add_argument(
-        "--tokio-threads",
-        type=str,
-        default="match",
-        help="Rust TOKIO_WORKER_THREADS policy: 'match' (4 single-worker / 8 replicated to match JVM Netty threads), 'auto' (all CPUs), or explicit integer",
-    )
-    parser.add_argument(
-        "--jvm-io-mode",
-        type=str,
-        choices=["NIO", "EPOLL"],
-        default=default_jvm_io_mode(),
+        "--jvm-io-mode", type=str, choices=["NIO", "EPOLL"], default=default_jvm_io_mode(),
         help="Netty I/O transport mode for JVM worker/client (default: EPOLL on Linux, NIO on macOS)",
     )
-    parser.add_argument(
-        "--disable-metrics",
-        action="store_true",
-        help="Disable celeborn.metrics.enabled on both workers (default: true, matching production)",
-    )
+    parser.add_argument("--disable-metrics", action="store_true", help="Disable celeborn.metrics.enabled on both workers")
     parser.add_argument("--celeborn-source", type=Path, default=DEFAULT_CELEBORN_SOURCE)
     parser.add_argument("--rust-bin", type=Path, default=DEFAULT_RUST_BIN)
     parser.add_argument("--rebuild-jvm", action="store_true", help="Force recompiling CelebornBench.scala")
@@ -2184,15 +1695,13 @@ def main() -> int:
 
     actual_commit = cmd_out(["git", "-C", str(args.celeborn_source), "rev-parse", "HEAD"])
     if actual_commit != PINNED_CELEBORN_COMMIT:
-        raise RuntimeError(
-            f"Celeborn source commit mismatch: expected {PINNED_CELEBORN_COMMIT}, got {actual_commit}"
-        )
+        raise RuntimeError(f"Celeborn source commit mismatch: expected {PINNED_CELEBORN_COMMIT}, got {actual_commit}")
 
-    base_worker_props = dict(SHARED_WORKER_TUNING)
-    if args.disable_metrics:
-        base_worker_props["celeborn.metrics.enabled"] = "false"
-    for mod in ("data", "push", "fetch", "replicate", "rpc"):
-        base_worker_props[f"celeborn.{mod}.io.mode"] = args.jvm_io_mode
+    base_worker_props = {
+        **SHARED_WORKER_TUNING,
+        **({"celeborn.metrics.enabled": "false"} if args.disable_metrics else {}),
+        **{f"celeborn.{mod}.io.mode": args.jvm_io_mode for mod in ("data", "push", "fetch", "replicate", "rpc")},
+    }
 
     cfgs = build_workload_configs(args.smoke, args.jvm_io_mode)
     trials = args.trials if args.trials is not None else int(cfgs["default_trials"])
@@ -2204,12 +1713,7 @@ def main() -> int:
 
     runtime_cp = compile_bench_jvm(args.celeborn_source, force=args.rebuild_jvm)
     env_info = collect_environment(
-        args.celeborn_source,
-        args.rust_bin,
-        base_worker_props,
-        args.tokio_threads,
-        args.jvm_io_mode,
-        trials,
+        args.celeborn_source, args.rust_bin, base_worker_props, args.tokio_threads, args.jvm_io_mode, trials
     )
 
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2221,7 +1725,11 @@ def main() -> int:
     _TEMP_DIRS.append(tmp_root)
 
     print(f"Benchmark mode : {mode_tag.upper()} (trials={trials})", flush=True)
-    print(f"Parity config  : tokio_threads={args.tokio_threads} (single={single_tokio_threads}, repl={repl_tokio_threads}), jvm_io_mode={args.jvm_io_mode}, metrics={base_worker_props['celeborn.metrics.enabled']}", flush=True)
+    print(
+        f"Parity config  : tokio_threads={args.tokio_threads} (single={single_tokio_threads}, repl={repl_tokio_threads}), "
+        f"jvm_io_mode={args.jvm_io_mode}, metrics={base_worker_props['celeborn.metrics.enabled']}",
+        flush=True,
+    )
     print(f"Rust binary    : {args.rust_bin}", flush=True)
     print(f"JVM baseline   : Apache Celeborn 0.7.0 ({actual_commit[:12]})", flush=True)
     print(f"Output dir     : {out_dir}", flush=True)
@@ -2231,106 +1739,30 @@ def main() -> int:
 
     if "cold_start" in selected:
         benchmarks["cold_start"] = run_cold_start_benchmark(
-            runtime_cp,
-            args.rust_bin,
-            cfgs["cold_start_runs"],
-            tmp_root,
-            base_worker_props,
-            single_tokio_threads,
+            runtime_cp, args.rust_bin, cfgs["cold_start_runs"], tmp_root, base_worker_props, single_tokio_threads
         )
 
-    if "reduce_memory" in selected:
-        mem_props = dict(base_worker_props)
-        mem_props.update({
-            "celeborn.storage.availableTypes": "MEMORY,HDD",
-            "celeborn.worker.storage.createFilePolicy": "MEMORY,HDD",
-            "celeborn.worker.storage.evictFilePolicy": "MEMORY,HDD",
-            "celeborn.worker.memoryFileStorage.maxFileSize": "64m",
-            "celeborn.worker.directMemoryRatioForMemoryFileStorage": "0.35",
-        })
-        benchmarks["reduce_memory"] = run_single_worker_scenario(
-            "reduce_memory",
-            "[2/6] Single-Worker Reduce Shuffle (In-Memory Tier: MEMORY,HDD)",
-            runtime_cp,
-            args.rust_bin,
-            tmp_root,
-            "MEMORY,HDD",
-            mem_props,
-            cfgs["reduce_memory"],
+    for spec in SCENARIO_SPECS:
+        name = spec["name"]
+        if name not in selected:
+            continue
+        is_repl = bool(spec.get("replicated", False))
+        benchmarks[name] = run_scenario(
+            name=name,
+            title=spec["title"],
+            runtime_cp=runtime_cp,
+            rust_bin=args.rust_bin,
+            tmp_root=tmp_root,
+            storage_types=spec["storage_types"],
+            worker_props={**base_worker_props, **spec["extra_props"]},
+            client_template=cfgs[name],
             trials=trials,
-            rust_tokio_threads=single_tokio_threads,
-            assert_zero_disk=True,
+            rust_tokio_threads=repl_tokio_threads if is_repl else single_tokio_threads,
+            replicated=is_repl,
+            assert_zero_disk=bool(spec.get("assert_zero_disk", False)),
         )
 
-    if "reduce_disk" in selected:
-        disk_props = dict(base_worker_props)
-        disk_props["celeborn.storage.availableTypes"] = "HDD"
-        benchmarks["reduce_disk"] = run_single_worker_scenario(
-            "reduce_disk",
-            "[3/6] Single-Worker Reduce Shuffle (pushData, Local Disk + Warm Page-Cache Fetch)",
-            runtime_cp,
-            args.rust_bin,
-            tmp_root,
-            "HDD",
-            disk_props,
-            cfgs["reduce_disk"],
-            trials=trials,
-            rust_tokio_threads=single_tokio_threads,
-        )
-
-    if "reduce_merged" in selected:
-        merged_props = dict(base_worker_props)
-        merged_props["celeborn.storage.availableTypes"] = "HDD"
-        benchmarks["reduce_merged"] = run_single_worker_scenario(
-            "reduce_merged",
-            "[4/6] Single-Worker Reduce Shuffle (mergeData / PushMergedData, Local Disk)",
-            runtime_cp,
-            args.rust_bin,
-            tmp_root,
-            "HDD",
-            merged_props,
-            cfgs["reduce_merged"],
-            trials=trials,
-            rust_tokio_threads=single_tokio_threads,
-        )
-
-    if "map_partition" in selected:
-        map_props = dict(base_worker_props)
-        map_props.update({
-            "celeborn.storage.availableTypes": "HDD",
-            "celeborn.worker.memory.readBuffer.size": "32k",
-        })
-        benchmarks["map_partition"] = run_single_worker_scenario(
-            "map_partition",
-            "[5/6] Single-Worker Map Partition (Push + Commit + Credit-Stream Fetch)",
-            runtime_cp,
-            args.rust_bin,
-            tmp_root,
-            "HDD",
-            map_props,
-            cfgs["map_partition"],
-            trials=trials,
-            rust_tokio_threads=single_tokio_threads,
-        )
-
-    if "replicated_push" in selected:
-        benchmarks["replicated_push"] = run_replicated_scenario(
-            runtime_cp,
-            args.rust_bin,
-            tmp_root,
-            cfgs["replicated_push"],
-            base_worker_props,
-            trials=trials,
-            rust_tokio_threads=repl_tokio_threads,
-        )
-
-    report = {
-        "schema_version": 2,
-        "smoke": args.smoke,
-        "environment": env_info,
-        "benchmarks": benchmarks,
-    }
-
+    report = {"schema_version": 2, "smoke": args.smoke, "environment": env_info, "benchmarks": benchmarks}
     json_path = out_dir / "results.json"
     md_path = out_dir / "report.md"
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.{Arrays, BitSet}
 import java.util.concurrent.{Callable, ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, Executors, Semaphore, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import java.util.zip.CRC32
 
 import scala.collection.JavaConverters._
@@ -30,64 +30,38 @@ import org.apache.celeborn.service.deploy.MiniClusterFeature
 object JsonUtil {
   val mapper = new ObjectMapper()
 
+  def obj(kvs: (String, Any)*): java.util.LinkedHashMap[String, AnyRef] = {
+    val map = new java.util.LinkedHashMap[String, AnyRef](kvs.size)
+    kvs.foreach { case (k, v) => map.put(k, v.asInstanceOf[AnyRef]) }
+    map
+  }
+
   def toJson(value: Any): String = mapper.writeValueAsString(value)
 
   def readMap(json: String): java.util.Map[String, AnyRef] =
     mapper.readValue(json, classOf[java.util.Map[String, AnyRef]])
 
   def emitEvent(eventName: String, payload: java.util.Map[String, AnyRef]): Unit = {
-    val envelope = new java.util.LinkedHashMap[String, AnyRef]()
-    envelope.put("event", eventName)
-    envelope.put("data", payload)
-    System.out.println("BENCH_EVENT " + toJson(envelope))
+    System.out.println("BENCH_EVENT " + toJson(obj("event" -> eventName, "data" -> payload)))
     System.out.flush()
   }
 }
 
 final class LatencyRecorder {
   private val enabled = new AtomicBoolean(false)
-  private val perBucket = new ConcurrentHashMap[String, ConcurrentLinkedQueue[Array[Long]]]()
-  private val bucketLocal = ThreadLocal.withInitial[java.util.HashMap[String, LatencyChunk]](
-    new java.util.function.Supplier[java.util.HashMap[String, LatencyChunk]] {
-      override def get(): java.util.HashMap[String, LatencyChunk] = new java.util.HashMap[String, LatencyChunk]()
-    })
-  private val allChunks = new ConcurrentLinkedQueue[(String, LatencyChunk)]()
-
-  final class LatencyChunk {
-    var buf = new Array[Long](4096)
-    var len = 0
-  }
+  private val perBucket = new ConcurrentHashMap[String, ConcurrentLinkedQueue[java.lang.Long]]()
 
   def setEnabled(value: Boolean): Unit = enabled.set(value)
   def isEnabled: Boolean = enabled.get()
 
   def record(bucket: String, nanos: Long): Unit = {
     if (!enabled.get()) return
-    val map = bucketLocal.get()
-    var chunk = map.get(bucket)
-    if (chunk == null) {
-      chunk = new LatencyChunk()
-      map.put(bucket, chunk)
-      allChunks.add((bucket, chunk))
-    }
-    if (chunk.len == chunk.buf.length) {
-      val q = perBucket.computeIfAbsent(bucket, _ => new ConcurrentLinkedQueue[Array[Long]]())
-      q.add(chunk.buf)
-      chunk.buf = new Array[Long](4096)
-      chunk.len = 0
-    }
-    chunk.buf(chunk.len) = nanos
-    chunk.len += 1
+    perBucket
+      .computeIfAbsent(bucket, _ => new ConcurrentLinkedQueue[java.lang.Long]())
+      .add(java.lang.Long.valueOf(nanos))
   }
 
-  def reset(): Unit = {
-    perBucket.clear()
-    val it = allChunks.iterator()
-    while (it.hasNext) {
-      val (_, chunk) = it.next()
-      chunk.len = 0
-    }
-  }
+  def reset(): Unit = perBucket.clear()
 
   def summarize(bucketLabels: Map[String, String]): java.util.Map[String, AnyRef] = {
     val grouped = new mutable.HashMap[String, mutable.ArrayBuffer[Long]]()
@@ -96,46 +70,23 @@ final class LatencyRecorder {
       val arr = grouped.getOrElseUpdate(label, new mutable.ArrayBuffer[Long]())
       val it = queue.iterator()
       while (it.hasNext) {
-        val block = it.next()
-        var i = 0
-        while (i < block.length) {
-          arr += block(i)
-          i += 1
-        }
-      }
-    }
-    val chunkIt = allChunks.iterator()
-    while (chunkIt.hasNext) {
-      val (bucket, chunk) = chunkIt.next()
-      if (chunk.len > 0) {
-        val label = bucketLabels.getOrElse(bucket, bucket)
-        val arr = grouped.getOrElseUpdate(label, new mutable.ArrayBuffer[Long]())
-        var i = 0
-        while (i < chunk.len) {
-          arr += chunk.buf(i)
-          i += 1
-        }
+        arr += it.next().longValue()
       }
     }
 
     val all = new mutable.ArrayBuffer[Long]()
     grouped.values.foreach(all ++= _)
 
-    val result = new java.util.LinkedHashMap[String, AnyRef]()
-    result.put("overall", computePercentiles(all.toArray))
     val byBucket = new java.util.LinkedHashMap[String, AnyRef]()
     grouped.toSeq.sortBy(_._1).foreach { case (label, values) =>
       byBucket.put(label, computePercentiles(values.toArray))
     }
-    result.put("by_target", byBucket)
-    result
+    JsonUtil.obj("overall" -> computePercentiles(all.toArray), "by_target" -> byBucket)
   }
 
   private def computePercentiles(samples: Array[Long]): java.util.Map[String, AnyRef] = {
-    val out = new java.util.LinkedHashMap[String, AnyRef]()
-    out.put("count", java.lang.Long.valueOf(samples.length.toLong))
     if (samples.isEmpty) {
-      return out
+      return JsonUtil.obj("count" -> 0L)
     }
     Arrays.sort(samples)
     var sum = 0.0
@@ -148,14 +99,16 @@ final class LatencyRecorder {
       val idx = math.min(samples.length - 1, math.max(0, math.ceil(p * samples.length).toInt - 1))
       samples(idx).toDouble / 1e6
     }
-    out.put("min_ms", java.lang.Double.valueOf(samples(0).toDouble / 1e6))
-    out.put("mean_ms", java.lang.Double.valueOf((sum / samples.length) / 1e6))
-    out.put("p50_ms", java.lang.Double.valueOf(pct(0.50)))
-    out.put("p95_ms", java.lang.Double.valueOf(pct(0.95)))
-    out.put("p99_ms", java.lang.Double.valueOf(pct(0.99)))
-    out.put("p99_9_ms", java.lang.Double.valueOf(pct(0.999)))
-    out.put("max_ms", java.lang.Double.valueOf(samples(samples.length - 1).toDouble / 1e6))
-    out
+    JsonUtil.obj(
+      "count" -> samples.length.toLong,
+      "min_ms" -> (samples(0).toDouble / 1e6),
+      "mean_ms" -> ((sum / samples.length) / 1e6),
+      "p50_ms" -> pct(0.50),
+      "p95_ms" -> pct(0.95),
+      "p99_ms" -> pct(0.99),
+      "p99_9_ms" -> pct(0.999),
+      "max_ms" -> (samples(samples.length - 1).toDouble / 1e6),
+    )
   }
 }
 
@@ -382,16 +335,17 @@ object BenchMaster {
     val controlPort = args(1).toInt
     val storageTypes = if (args.length > 2) args(2) else "HDD"
 
-    val masterConf = new mutable.LinkedHashMap[String, String]()
-    masterConf.put("celeborn.master.host", "127.0.0.1")
-    masterConf.put("celeborn.master.port", masterPort.toString)
-    masterConf.put("celeborn.master.endpoints", s"127.0.0.1:$masterPort")
-    masterConf.put("celeborn.metrics.enabled", "false")
-    masterConf.put("celeborn.worker.heartbeat.timeout", "120s")
-    masterConf.put("celeborn.storage.availableTypes", storageTypes)
+    val masterConf = Map(
+      "celeborn.master.host" -> "127.0.0.1",
+      "celeborn.master.port" -> masterPort.toString,
+      "celeborn.master.endpoints" -> s"127.0.0.1:$masterPort",
+      "celeborn.metrics.enabled" -> "false",
+      "celeborn.worker.heartbeat.timeout" -> "120s",
+      "celeborn.storage.availableTypes" -> storageTypes,
+    )
 
     val cluster = new MiniClusterFeature {}
-    val (master, _) = cluster.setupMiniClusterWithRandomPorts(masterConf.toMap, Map.empty, 0)
+    val (master, _) = cluster.setupMiniClusterWithRandomPorts(masterConf, Map.empty, 0)
 
     val server = HttpServer.create(new InetSocketAddress("127.0.0.1", controlPort), 16)
     val shutdownLatch = new CountDownLatch(1)
@@ -412,106 +366,63 @@ object BenchMaster {
       }.toMap
     }
 
-    def snapshotWorkers(): java.util.List[java.util.Map[String, AnyRef]] = {
-      val available = master.statusSystem.availableWorkers.asScala.map(_.toUniqueId).toSet
-      val list = new java.util.ArrayList[java.util.Map[String, AnyRef]]()
-      master.statusSystem.workersMap.synchronized {
-        master.statusSystem.workersMap.values().asScala.foreach { w =>
-          val item = new java.util.LinkedHashMap[String, AnyRef]()
-          item.put("uniqueId", w.toUniqueId)
-          item.put("host", w.host)
-          item.put("rpcPort", java.lang.Integer.valueOf(w.rpcPort))
-          item.put("pushPort", java.lang.Integer.valueOf(w.pushPort))
-          item.put("fetchPort", java.lang.Integer.valueOf(w.fetchPort))
-          item.put("replicatePort", java.lang.Integer.valueOf(w.replicatePort))
-          item.put("available", java.lang.Boolean.valueOf(available.contains(w.toUniqueId)))
-          list.add(item)
-        }
-      }
-      list
+    def route(path: String)(fn: HttpExchange => Unit): Unit = {
+      server.createContext(path, new HttpHandler {
+        override def handle(exchange: HttpExchange): Unit = fn(exchange)
+      })
     }
 
-    server.createContext("/health", new HttpHandler {
-      override def handle(exchange: HttpExchange): Unit = {
-        val out = new java.util.LinkedHashMap[String, AnyRef]()
-        out.put("status", "ok")
-        out.put("masterPort", java.lang.Integer.valueOf(masterPort))
-        sendJson(exchange, 200, out)
-      }
-    })
-
-    server.createContext("/workers", new HttpHandler {
-      override def handle(exchange: HttpExchange): Unit = {
-        val out = new java.util.LinkedHashMap[String, AnyRef]()
-        out.put("workers", snapshotWorkers())
-        sendJson(exchange, 200, out)
-      }
-    })
-
-    server.createContext("/wait-worker", new HttpHandler {
-      override def handle(exchange: HttpExchange): Unit = {
-        val params = queryParams(exchange)
-        val rpcPort = params.getOrElse("rpcPort", "-1").toInt
-        val timeoutMs = params.getOrElse("timeoutMs", "60000").toLong
-        val deadline = System.nanoTime() + timeoutMs * 1000000L
-        var found: Option[org.apache.celeborn.common.meta.WorkerInfo] = None
-        while (found.isEmpty && System.nanoTime() < deadline) {
-          val candidate = master.statusSystem.workersMap.synchronized {
-            master.statusSystem.workersMap.values().asScala.find(_.rpcPort == rpcPort)
-          }
-          if (candidate.isDefined && master.statusSystem.availableWorkers.contains(candidate.get)) {
-            found = candidate
-          } else {
-            Thread.sleep(1L)
-          }
+    route("/wait-worker") { exchange =>
+      val params = queryParams(exchange)
+      val rpcPort = params.getOrElse("rpcPort", "-1").toInt
+      val timeoutMs = params.getOrElse("timeoutMs", "60000").toLong
+      val deadline = System.nanoTime() + timeoutMs * 1000000L
+      var found: Option[org.apache.celeborn.common.meta.WorkerInfo] = None
+      while (found.isEmpty && System.nanoTime() < deadline) {
+        val candidate = master.statusSystem.workersMap.synchronized {
+          master.statusSystem.workersMap.values().asScala.find(_.rpcPort == rpcPort)
         }
-        val out = new java.util.LinkedHashMap[String, AnyRef]()
-        found match {
-          case Some(w) =>
-            out.put("registered", java.lang.Boolean.TRUE)
-            out.put("uniqueId", w.toUniqueId)
-            out.put("rpcPort", java.lang.Integer.valueOf(w.rpcPort))
-            out.put("pushPort", java.lang.Integer.valueOf(w.pushPort))
-            out.put("fetchPort", java.lang.Integer.valueOf(w.fetchPort))
-            out.put("replicatePort", java.lang.Integer.valueOf(w.replicatePort))
-            out.put("registeredEpochMs", java.lang.Long.valueOf(System.currentTimeMillis()))
-            sendJson(exchange, 200, out)
-          case None =>
-            out.put("registered", java.lang.Boolean.FALSE)
-            out.put("error", s"Worker rpcPort=$rpcPort did not register within ${timeoutMs}ms")
-            sendJson(exchange, 504, out)
+        if (candidate.isDefined && master.statusSystem.availableWorkers.contains(candidate.get)) {
+          found = candidate
+        } else {
+          Thread.sleep(1L)
         }
       }
-    })
-
-    server.createContext("/clear-workers", new HttpHandler {
-      override def handle(exchange: HttpExchange): Unit = {
-        master.statusSystem.workersMap.synchronized {
-          master.statusSystem.workersMap.clear()
-        }
-        master.statusSystem.availableWorkers.clear()
-        val out = new java.util.LinkedHashMap[String, AnyRef]()
-        out.put("cleared", java.lang.Boolean.TRUE)
-        sendJson(exchange, 200, out)
+      found match {
+        case Some(w) =>
+          sendJson(exchange, 200, JsonUtil.obj(
+            "registered" -> true,
+            "uniqueId" -> w.toUniqueId,
+            "rpcPort" -> w.rpcPort,
+            "pushPort" -> w.pushPort,
+            "fetchPort" -> w.fetchPort,
+            "replicatePort" -> w.replicatePort,
+            "registeredEpochMs" -> System.currentTimeMillis(),
+          ))
+        case None =>
+          sendJson(exchange, 504, JsonUtil.obj(
+            "registered" -> false,
+            "error" -> s"Worker rpcPort=$rpcPort did not register within ${timeoutMs}ms",
+          ))
       }
-    })
+    }
 
-    server.createContext("/shutdown", new HttpHandler {
-      override def handle(exchange: HttpExchange): Unit = {
-        val out = new java.util.LinkedHashMap[String, AnyRef]()
-        out.put("shuttingDown", java.lang.Boolean.TRUE)
-        sendJson(exchange, 200, out)
-        shutdownLatch.countDown()
+    route("/clear-workers") { exchange =>
+      master.statusSystem.workersMap.synchronized {
+        master.statusSystem.workersMap.clear()
       }
-    })
+      master.statusSystem.availableWorkers.clear()
+      sendJson(exchange, 200, JsonUtil.obj("cleared" -> true))
+    }
+
+    route("/shutdown") { exchange =>
+      sendJson(exchange, 200, JsonUtil.obj("shuttingDown" -> true))
+      shutdownLatch.countDown()
+    }
 
     server.setExecutor(Executors.newCachedThreadPool())
     server.start()
-
-    val ready = new java.util.LinkedHashMap[String, AnyRef]()
-    ready.put("masterPort", java.lang.Integer.valueOf(masterPort))
-    ready.put("controlPort", java.lang.Integer.valueOf(controlPort))
-    JsonUtil.emitEvent("master_ready", ready)
+    JsonUtil.emitEvent("master_ready", JsonUtil.obj("masterPort" -> masterPort, "controlPort" -> controlPort))
 
     shutdownLatch.await()
     server.stop(0)
@@ -541,8 +452,7 @@ object BenchClient {
   }
 
   private def transportMessageBytes(messageType: MessageType, payload: Array[Byte]): Array[Byte] = {
-    val message = new TransportMessage(messageType, payload)
-    val buffer = message.toByteBuffer()
+    val buffer = new TransportMessage(messageType, payload).toByteBuffer()
     val bytes = new Array[Byte](buffer.remaining())
     buffer.get(bytes)
     bytes
@@ -583,8 +493,7 @@ object BenchClient {
   }
 
   private def runMain(args: Array[String]): Unit = {
-    val configPath = args(0)
-    val raw = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(configPath)), StandardCharsets.UTF_8)
+    val raw = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(args(0))), StandardCharsets.UTF_8)
     val cfg = JsonUtil.readMap(raw)
 
     val mode = strOpt(cfg, "mode", "reduce")
@@ -629,8 +538,29 @@ object BenchClient {
     val lifecycleManager = new LifecycleManager(appId, clientConf)
     val shuffleClient = new InstrumentedShuffleClient(appId, clientConf, UserIdentifier("bench", "user"), recorder)
     shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
-
     val shuffleCounter = new AtomicInteger(1)
+
+    def runPhase(
+        phaseCfg: java.util.Map[String, AnyRef],
+        recordLatency: Boolean,
+        cleanupFinal: Boolean): java.util.Map[String, AnyRef] = {
+      if (recordLatency) {
+        recorder.reset()
+        recorder.setEnabled(true)
+      } else {
+        recorder.setEnabled(false)
+      }
+      try {
+        if (mode == "map_partition") {
+          runMapPartitionPhase(appId, shuffleClient, recorder, phaseCfg, shuffleCounter, workerLabels.toMap, recordLatency, cleanupFinal)
+        } else {
+          runReducePhase(shuffleClient, recorder, phaseCfg, shuffleCounter, workerLabels.toMap, recordLatency, cleanupFinal)
+        }
+      } finally {
+        recorder.setEnabled(false)
+      }
+    }
+
     try {
       val clientWarmupCfg = cfg.get("clientWarmup").asInstanceOf[java.util.Map[String, AnyRef]]
       val coldCfg = cfg.get("cold").asInstanceOf[java.util.Map[String, AnyRef]]
@@ -638,22 +568,14 @@ object BenchClient {
       val measureCfg = cfg.get("measure").asInstanceOf[java.util.Map[String, AnyRef]]
       val reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))
 
-      // 0a. Optional client-only C2 JIT pre-warmup against throwaway worker(s) so the
-      //     subsequent cold-worker pass isolates worker warmup without cold-client throttling.
+      // 0a. Pre-warm BenchClient & BenchMaster against throwaway worker(s) before cold target pass.
       if (clientWarmupCfg != null) {
-        recorder.setEnabled(false)
-        val cwResult = if (mode == "map_partition") {
-          runMapPartitionPhase(appId, shuffleClient, recorder, clientWarmupCfg, shuffleCounter, workerLabels.toMap, recordLatency = false, cleanupFinal = true)
-        } else {
-          runReducePhase(shuffleClient, recorder, clientWarmupCfg, shuffleCounter, workerLabels.toMap, recordLatency = false, cleanupFinal = true)
-        }
-        JsonUtil.emitEvent("client_warmup_done", cwResult)
+        JsonUtil.emitEvent("client_warmup_done", runPhase(clientWarmupCfg, recordLatency = false, cleanupFinal = true))
       }
 
-      // 0b. Optional cold (unwarmed) worker measured phase right after target worker startup.
-      //     The orchestrator swaps in fresh target worker(s) between client_warmup_done and GO_COLD.
+      // 0b. Cold (unwarmed) target worker measured pass right after target worker startup.
       if (coldCfg != null) {
-        JsonUtil.emitEvent("cold_ready", new java.util.LinkedHashMap[String, AnyRef]())
+        JsonUtil.emitEvent("cold_ready", JsonUtil.obj())
         val coldLine = reader.readLine()
         if (coldLine == null || (!coldLine.trim.startsWith("GO_COLD") && !coldLine.trim.equalsIgnoreCase("GO"))) {
           throw new IllegalStateException(s"Expected GO_COLD signal on stdin, got: $coldLine")
@@ -666,42 +588,20 @@ object BenchClient {
             JsonUtil.readMap(labelsJson).asScala.foreach { case (k, v) => workerLabels.put(k, v.toString) }
           }
         }
-        recorder.reset()
-        recorder.setEnabled(true)
-        val coldResult = if (mode == "map_partition") {
-          runMapPartitionPhase(appId, shuffleClient, recorder, coldCfg, shuffleCounter, workerLabels.toMap, recordLatency = true, cleanupFinal = true)
-        } else {
-          runReducePhase(shuffleClient, recorder, coldCfg, shuffleCounter, workerLabels.toMap, recordLatency = true, cleanupFinal = true)
-        }
-        recorder.setEnabled(false)
-        JsonUtil.emitEvent("cold_done", coldResult)
+        JsonUtil.emitEvent("cold_done", runPhase(coldCfg, recordLatency = true, cleanupFinal = true))
       }
 
-      // 1. C2 JIT warmup phase (latency recording disabled, excluded from cold and warm timing)
-      recorder.setEnabled(false)
-      val warmupResult = if (mode == "map_partition") {
-        runMapPartitionPhase(appId, shuffleClient, recorder, warmupCfg, shuffleCounter, workerLabels.toMap, recordLatency = false, cleanupFinal = true)
-      } else {
-        runReducePhase(shuffleClient, recorder, warmupCfg, shuffleCounter, workerLabels.toMap, recordLatency = false, cleanupFinal = true)
-      }
-      JsonUtil.emitEvent("warmup_done", warmupResult)
+      // 1. Target worker C2 JIT warmup pass (excluded from both cold and warm timing).
+      JsonUtil.emitEvent("warmup_done", runPhase(warmupCfg, recordLatency = false, cleanupFinal = true))
 
-      // 2. Wait for orchestrator GO signal so warm worker CPU/RSS snapshots exclude warmup
+      // 2. Wait for orchestrator GO signal so warm worker CPU/RSS snapshots exclude warmup.
       val line = reader.readLine()
       if (line == null || !line.trim.equalsIgnoreCase("GO")) {
         throw new IllegalStateException(s"Expected GO signal on stdin, got: $line")
       }
 
-      // 3. C2-warmed steady-state measured phase
-      recorder.reset()
-      recorder.setEnabled(true)
-      val measureResult = if (mode == "map_partition") {
-        runMapPartitionPhase(appId, shuffleClient, recorder, measureCfg, shuffleCounter, workerLabels.toMap, recordLatency = true, cleanupFinal = false)
-      } else {
-        runReducePhase(shuffleClient, recorder, measureCfg, shuffleCounter, workerLabels.toMap, recordLatency = true, cleanupFinal = false)
-      }
-      recorder.setEnabled(false)
-      JsonUtil.emitEvent("measure_done", measureResult)
+      // 3. C2-warmed steady-state measured pass.
+      JsonUtil.emitEvent("measure_done", runPhase(measureCfg, recordLatency = true, cleanupFinal = false))
     } finally {
       try { shuffleClient.shutdown() } catch { case _: Throwable => () }
       try { lifecycleManager.stop() } catch { case _: Throwable => () }
@@ -710,10 +610,66 @@ object BenchClient {
   }
 
   private def emitPhaseBoundary(phase: String, enabled: Boolean): Unit = {
-    if (!enabled) return
-    val payload = new java.util.LinkedHashMap[String, AnyRef]()
-    payload.put("phase", phase)
-    JsonUtil.emitEvent("phase_boundary", payload)
+    if (enabled) JsonUtil.emitEvent("phase_boundary", JsonUtil.obj("phase" -> phase))
+  }
+
+  private def cleanupIteration(
+      shuffleClient: InstrumentedShuffleClient,
+      shuffleId: Int,
+      iter: Int,
+      iterations: Int,
+      cleanupFinal: Boolean,
+      recordLatency: Boolean): Unit = {
+    if (cleanupFinal || iter + 1 < iterations) {
+      emitPhaseBoundary("cleanup_start", recordLatency)
+      try { shuffleClient.cleanupShuffle(shuffleId) } catch { case _: Throwable => () }
+      emitPhaseBoundary("cleanup_end", recordLatency)
+    }
+  }
+
+  private def buildPhaseSummary(
+      mode: String,
+      iterations: Int,
+      totalBytesPushed: Long,
+      totalBytesFetched: Long,
+      totalRecordsVerified: Long,
+      totalPushNanos: Long,
+      totalCommitNanos: Long,
+      totalFetchNanos: Long,
+      totalFillNanos: Long,
+      totalVerifyNanos: Long,
+      recordLatency: Boolean,
+      recorder: LatencyRecorder,
+      workerLabels: Map[String, String],
+      extra: (String, Any)*): java.util.Map[String, AnyRef] = {
+    val totalPushS = totalPushNanos.toDouble / 1e9
+    val totalCommitS = totalCommitNanos.toDouble / 1e9
+    val totalFetchS = totalFetchNanos.toDouble / 1e9
+    val totalS = totalPushS + totalCommitS + totalFetchS
+    val totalMiB = totalBytesPushed.toDouble / (1024.0 * 1024.0)
+
+    val out = JsonUtil.obj(
+      "mode" -> mode,
+      "iterations" -> iterations,
+      "bytesPushed" -> totalBytesPushed,
+      "bytesFetched" -> totalBytesFetched,
+      "recordsVerified" -> totalRecordsVerified,
+      "integrityVerified" -> true,
+      "pushSeconds" -> totalPushS,
+      "commitSeconds" -> totalCommitS,
+      "fetchSeconds" -> totalFetchS,
+      "totalSeconds" -> totalS,
+      "clientFillCpuSeconds" -> (totalFillNanos.toDouble / 1e9),
+      "clientVerifyCpuSeconds" -> (totalVerifyNanos.toDouble / 1e9),
+      "pushMiBPerSec" -> (totalMiB / totalPushS),
+      "fetchMiBPerSec" -> (totalMiB / totalFetchS),
+      "endToEndMiBPerSec" -> ((totalMiB * 2.0) / totalS),
+    )
+    extra.foreach { case (k, v) => out.put(k, v.asInstanceOf[AnyRef]) }
+    if (recordLatency) {
+      out.put("pushLatency", recorder.summarize(workerLabels))
+    }
+    out
   }
 
   private def runReducePhase(
@@ -730,7 +686,6 @@ object BenchClient {
     val recordsPerMapperPerPartition = intOpt(phaseCfg, "recordsPerMapperPerPartition", 16)
     val recordSize = intOpt(phaseCfg, "recordSize", 65536)
     val iterations = intOpt(phaseCfg, "iterations", 1)
-    val cleanupBetween = boolOpt(phaseCfg, "cleanupBetweenIterations", true)
     val pushApi = strOpt(phaseCfg, "pushApi", "push")
     val useMergeData = pushApi.equalsIgnoreCase("merge")
 
@@ -758,7 +713,6 @@ object BenchClient {
         val shuffleId = shuffleCounter.getAndIncrement()
         val attemptId = 0
 
-        // Pre-register shuffle to establish partition locations & record placement breakdown
         val locMap = shuffleClient.getPartitionLocation(shuffleId, numMappers, numPartitions)
         for (p <- 0 until numPartitions) {
           val loc = locMap.get(Integer.valueOf(p))
@@ -917,18 +871,17 @@ object BenchClient {
         val commitS = (commitEnd - commitStart).toDouble / 1e9
         val fetchS = (fetchEnd - fetchStart).toDouble / 1e9
         val mib = iterPushed.toDouble / (1024.0 * 1024.0)
-
-        val item = new java.util.LinkedHashMap[String, AnyRef]()
-        item.put("iteration", java.lang.Integer.valueOf(iter))
-        item.put("shuffleId", java.lang.Integer.valueOf(shuffleId))
-        item.put("bytes", java.lang.Long.valueOf(iterPushed))
-        item.put("recordsVerified", java.lang.Long.valueOf(iterVerified))
-        item.put("pushSeconds", java.lang.Double.valueOf(pushS))
-        item.put("commitSeconds", java.lang.Double.valueOf(commitS))
-        item.put("fetchSeconds", java.lang.Double.valueOf(fetchS))
-        item.put("pushMiBPerSec", java.lang.Double.valueOf(mib / pushS))
-        item.put("fetchMiBPerSec", java.lang.Double.valueOf(mib / fetchS))
-        iterResults.add(item)
+        iterResults.add(JsonUtil.obj(
+          "iteration" -> iter,
+          "shuffleId" -> shuffleId,
+          "bytes" -> iterPushed,
+          "recordsVerified" -> iterVerified,
+          "pushSeconds" -> pushS,
+          "commitSeconds" -> commitS,
+          "fetchSeconds" -> fetchS,
+          "pushMiBPerSec" -> (mib / pushS),
+          "fetchMiBPerSec" -> (mib / fetchS),
+        ))
 
         totalBytesPushed += iterPushed
         totalBytesFetched += iterFetched
@@ -939,52 +892,34 @@ object BenchClient {
         totalVerifyNanos += iterVerifyNanos
         totalRecordsVerified += iterVerified
 
-        // Clean up all warmup iterations (including final) so warmup data never leaks into
-        // measured RSS/disk accounting; in measured mode keep the final iteration on disk for
-        // post-run storage verification.
-        if (cleanupBetween && (cleanupFinal || iter + 1 < iterations)) {
-          emitPhaseBoundary("cleanup_start", recordLatency)
-          try { shuffleClient.cleanupShuffle(shuffleId) } catch { case _: Throwable => () }
-          emitPhaseBoundary("cleanup_end", recordLatency)
-        }
+        cleanupIteration(shuffleClient, shuffleId, iter, iterations, cleanupFinal, recordLatency)
       }
     } finally {
       pool.shutdownNow()
     }
 
-    val totalPushS = totalPushNanos.toDouble / 1e9
-    val totalCommitS = totalCommitNanos.toDouble / 1e9
-    val totalFetchS = totalFetchNanos.toDouble / 1e9
-    val totalS = totalPushS + totalCommitS + totalFetchS
-    val totalMiB = totalBytesPushed.toDouble / (1024.0 * 1024.0)
-
-    val out = new java.util.LinkedHashMap[String, AnyRef]()
-    out.put("mode", "reduce")
-    out.put("pushApi", pushApi)
-    out.put("iterations", java.lang.Integer.valueOf(iterations))
-    out.put("bytesPushed", java.lang.Long.valueOf(totalBytesPushed))
-    out.put("bytesFetched", java.lang.Long.valueOf(totalBytesFetched))
-    out.put("recordsVerified", java.lang.Long.valueOf(totalRecordsVerified))
-    out.put("integrityVerified", java.lang.Boolean.TRUE)
-    out.put("pushSeconds", java.lang.Double.valueOf(totalPushS))
-    out.put("commitSeconds", java.lang.Double.valueOf(totalCommitS))
-    out.put("fetchSeconds", java.lang.Double.valueOf(totalFetchS))
-    out.put("totalSeconds", java.lang.Double.valueOf(totalS))
-    out.put("clientFillCpuSeconds", java.lang.Double.valueOf(totalFillNanos.toDouble / 1e9))
-    out.put("clientVerifyCpuSeconds", java.lang.Double.valueOf(totalVerifyNanos.toDouble / 1e9))
-    out.put("pushMiBPerSec", java.lang.Double.valueOf(totalMiB / totalPushS))
-    out.put("fetchMiBPerSec", java.lang.Double.valueOf(totalMiB / totalFetchS))
-    out.put("endToEndMiBPerSec", java.lang.Double.valueOf((totalMiB * 2.0) / totalS))
     val placementOut = new java.util.LinkedHashMap[String, AnyRef]()
     placementCounts.toSeq.sortBy(_._1).foreach { case (k, v) =>
       placementOut.put(k, java.lang.Integer.valueOf(v))
     }
-    out.put("partitionPlacement", placementOut)
-    out.put("perIteration", iterResults)
-    if (recordLatency) {
-      out.put("pushLatency", recorder.summarize(workerLabels))
-    }
-    out
+    buildPhaseSummary(
+      mode = "reduce",
+      iterations = iterations,
+      totalBytesPushed = totalBytesPushed,
+      totalBytesFetched = totalBytesFetched,
+      totalRecordsVerified = totalRecordsVerified,
+      totalPushNanos = totalPushNanos,
+      totalCommitNanos = totalCommitNanos,
+      totalFetchNanos = totalFetchNanos,
+      totalFillNanos = totalFillNanos,
+      totalVerifyNanos = totalVerifyNanos,
+      recordLatency = recordLatency,
+      recorder = recorder,
+      workerLabels = workerLabels,
+      "pushApi" -> pushApi,
+      "partitionPlacement" -> placementOut,
+      "perIteration" -> iterResults,
+    )
   }
 
   private def runMapPartitionPhase(
@@ -1003,13 +938,9 @@ object BenchClient {
     val maxInFlight = intOpt(phaseCfg, "maxInFlightPerPartition", 16)
     val initialCredit = intOpt(phaseCfg, "initialCredit", 128)
     val iterations = intOpt(phaseCfg, "iterations", 1)
-    val cleanupBetween = boolOpt(phaseCfg, "cleanupBetweenIterations", true)
 
     val basePayload = RecordCodec.buildBasePayload(recordSize)
     val pool = Executors.newFixedThreadPool(concurrency)
-
-    val reduceMapField = classOf[ShuffleClientImpl].getDeclaredField("reducePartitionMap")
-    reduceMapField.setAccessible(true)
 
     var totalBytesPushed = 0L
     var totalBytesFetched = 0L
@@ -1026,16 +957,8 @@ object BenchClient {
         val shuffleKey = s"$appId-$shuffleId"
         val attemptId = 0
 
-        val locations = new Array[PartitionLocation](numMapPartitions)
-        val outer = reduceMapField.get(shuffleClient)
-          .asInstanceOf[java.util.Map[Integer, java.util.concurrent.ConcurrentHashMap[Integer, PartitionLocation]]]
-        val partMap = outer.computeIfAbsent(
-          Integer.valueOf(shuffleId),
-          _ => new java.util.concurrent.ConcurrentHashMap[Integer, PartitionLocation]())
-        for (p <- 0 until numMapPartitions) {
-          val loc = shuffleClient.registerMapPartitionTask(shuffleId, numMapPartitions, p, attemptId, p)
-          partMap.put(Integer.valueOf(p), loc)
-          locations(p) = loc
+        val locations = Array.tabulate(numMapPartitions) { p =>
+          shuffleClient.registerMapPartitionTask(shuffleId, numMapPartitions, p, attemptId, p)
         }
 
         // Phase A: Concurrent pipelined map-partition push via Celeborn Netty TransportClient
@@ -1297,41 +1220,26 @@ object BenchClient {
         totalVerifyNanos += iterVerifyNanos
         totalRecordsVerified += iterVerified
 
-        if (cleanupBetween && (cleanupFinal || iter + 1 < iterations)) {
-          emitPhaseBoundary("cleanup_start", recordLatency)
-          try { shuffleClient.cleanupShuffle(shuffleId) } catch { case _: Throwable => () }
-          emitPhaseBoundary("cleanup_end", recordLatency)
-        }
+        cleanupIteration(shuffleClient, shuffleId, iter, iterations, cleanupFinal, recordLatency)
       }
     } finally {
       pool.shutdownNow()
     }
 
-    val totalPushS = totalPushNanos.toDouble / 1e9
-    val totalCommitS = totalCommitNanos.toDouble / 1e9
-    val totalFetchS = totalFetchNanos.toDouble / 1e9
-    val totalS = totalPushS + totalCommitS + totalFetchS
-    val totalMiB = totalBytesPushed.toDouble / (1024.0 * 1024.0)
-
-    val out = new java.util.LinkedHashMap[String, AnyRef]()
-    out.put("mode", "map_partition")
-    out.put("iterations", java.lang.Integer.valueOf(iterations))
-    out.put("bytesPushed", java.lang.Long.valueOf(totalBytesPushed))
-    out.put("bytesFetched", java.lang.Long.valueOf(totalBytesFetched))
-    out.put("recordsVerified", java.lang.Long.valueOf(totalRecordsVerified))
-    out.put("integrityVerified", java.lang.Boolean.TRUE)
-    out.put("pushSeconds", java.lang.Double.valueOf(totalPushS))
-    out.put("commitSeconds", java.lang.Double.valueOf(totalCommitS))
-    out.put("fetchSeconds", java.lang.Double.valueOf(totalFetchS))
-    out.put("totalSeconds", java.lang.Double.valueOf(totalS))
-    out.put("clientFillCpuSeconds", java.lang.Double.valueOf(totalFillNanos.toDouble / 1e9))
-    out.put("clientVerifyCpuSeconds", java.lang.Double.valueOf(totalVerifyNanos.toDouble / 1e9))
-    out.put("pushMiBPerSec", java.lang.Double.valueOf(totalMiB / totalPushS))
-    out.put("fetchMiBPerSec", java.lang.Double.valueOf(totalMiB / totalFetchS))
-    out.put("endToEndMiBPerSec", java.lang.Double.valueOf((totalMiB * 2.0) / totalS))
-    if (recordLatency) {
-      out.put("pushLatency", recorder.summarize(workerLabels))
-    }
-    out
+    buildPhaseSummary(
+      mode = "map_partition",
+      iterations = iterations,
+      totalBytesPushed = totalBytesPushed,
+      totalBytesFetched = totalBytesFetched,
+      totalRecordsVerified = totalRecordsVerified,
+      totalPushNanos = totalPushNanos,
+      totalCommitNanos = totalCommitNanos,
+      totalFetchNanos = totalFetchNanos,
+      totalFillNanos = totalFillNanos,
+      totalVerifyNanos = totalVerifyNanos,
+      recordLatency = recordLatency,
+      recorder = recorder,
+      workerLabels = workerLabels,
+    )
   }
 }
