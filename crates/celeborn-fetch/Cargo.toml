@@ -3,6 +3,12 @@ name = "celeborn-fetch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Chunk, sub-range, and map-partition credit-stream fetch engine for the Apache Celeborn 0.7.0 Rust Worker"
 
 [lints]
 workspace = true

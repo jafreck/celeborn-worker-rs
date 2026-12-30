@@ -3,6 +3,12 @@ name = "celeborn-rpc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "NettyRpcEnv, Java/V2 serialization, and Master HA client for the Apache Celeborn 0.7.0 Rust Worker"
 
 [lints]
 workspace = true

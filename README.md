@@ -1,6 +1,7 @@
 # celeborn-worker-rs
 
 [![CI](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/ci.yml)
+[![Release](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/release.yml/badge.svg)](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/release.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 A 100% safe-Rust (`unsafe_code = "forbid"`) drop-in replacement for the **[Apache Celeborn](https://github.com/apache/celeborn) 0.7.0 Worker**, wire-compatible with unchanged JVM Masters, JVM Workers, and shipped Spark, Flink, MapReduce, Tez, and C++ clients.
@@ -21,11 +22,13 @@ Migrated autonomously from upstream Java/Scala [apache/celeborn](https://github.
 
 ## Quickstart
 
-Requires Rust (2021 edition) and `protoc` (for `prost-build` in `celeborn-proto`).
+Requires Rust `>= 1.89` (2021 edition) and `protoc` (for `prost-build` in `celeborn-proto`).
 
-Build the release worker binary:
+Install from crates.io (once published) or build the release worker binary from source:
 
 ```sh
+cargo install celeborn-worker --locked
+# or build from source:
 cargo build --release --locked --bin celeborn-worker
 ```
 

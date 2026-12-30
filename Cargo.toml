@@ -16,21 +16,25 @@ members = [
 version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
+rust-version = "1.89"
+repository = "https://github.com/jafreck/celeborn-worker-rs"
+readme = "README.md"
+keywords = ["celeborn", "shuffle", "spark", "flink", "distributed"]
+categories = ["network-programming", "database-implementations"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-celeborn-proto = { path = "crates/celeborn-proto" }
-celeborn-common = { path = "crates/celeborn-common" }
-celeborn-metrics = { path = "crates/celeborn-metrics" }
-celeborn-transport = { path = "crates/celeborn-transport" }
-celeborn-rpc = { path = "crates/celeborn-rpc" }
-celeborn-storage = { path = "crates/celeborn-storage" }
-celeborn-fetch = { path = "crates/celeborn-fetch" }
-celeborn-http = { path = "crates/celeborn-http" }
+celeborn-proto = { version = "0.7.0", path = "crates/celeborn-proto" }
+celeborn-common = { version = "0.7.0", path = "crates/celeborn-common" }
+celeborn-metrics = { version = "0.7.0", path = "crates/celeborn-metrics" }
+celeborn-transport = { version = "0.7.0", path = "crates/celeborn-transport" }
+celeborn-rpc = { version = "0.7.0", path = "crates/celeborn-rpc" }
+celeborn-storage = { version = "0.7.0", path = "crates/celeborn-storage" }
+celeborn-fetch = { version = "0.7.0", path = "crates/celeborn-fetch" }
+celeborn-http = { version = "0.7.0", path = "crates/celeborn-http" }
 
-anyhow = "1"
 aws-lc-rs = "1"
 axum = "0.8"
 base64 = "0.22"
@@ -76,7 +80,6 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2"

@@ -3,6 +3,12 @@ name = "celeborn-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Protobuf definitions and wire domain types for the Apache Celeborn 0.7.0 Rust Worker"
 
 [lints]
 workspace = true
@@ -12,7 +18,6 @@ bytes.workspace = true
 prost.workspace = true
 roaring.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -20,4 +25,5 @@ tracing.workspace = true
 prost-build.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true

@@ -3,6 +3,12 @@ name = "celeborn-worker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "100% safe-Rust drop-in replacement for the Apache Celeborn 0.7.0 Worker"
 
 [lints]
 workspace = true
@@ -21,7 +27,6 @@ celeborn-rpc.workspace = true
 celeborn-storage.workspace = true
 celeborn-transport.workspace = true
 
-anyhow.workspace = true
 byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true

@@ -3,6 +3,12 @@ name = "celeborn-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Tiered memory, disk, HDFS, and S3 storage engine with redb crash recovery for the Apache Celeborn 0.7.0 Rust Worker"
 
 [lints]
 workspace = true

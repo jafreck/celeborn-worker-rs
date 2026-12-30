@@ -254,7 +254,6 @@ dependencies = [
 name = "celeborn-common"
 version = "0.7.0"
 dependencies = [
- "anyhow",
  "byteorder",
  "bytes",
  "celeborn-proto",
@@ -305,7 +304,6 @@ dependencies = [
  "celeborn-common",
  "celeborn-metrics",
  "celeborn-proto",
- "futures",
  "http",
  "hyper",
  "hyper-util",
@@ -320,7 +318,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
- "tower-http",
  "tracing",
 ]
 
@@ -453,7 +450,6 @@ dependencies = [
 name = "celeborn-worker"
 version = "0.7.0"
 dependencies = [
- "anyhow",
  "byteorder",
  "bytes",
  "celeborn-common",
@@ -2600,7 +2596,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
