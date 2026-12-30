@@ -286,7 +286,7 @@ dependencies = [
  "p12-keystore",
  "parking_lot",
  "percent-encoding",
- "prost 0.13.5",
+ "prost 0.14.6",
  "prost-build",
  "quick-xml",
  "rand 0.9.5",
