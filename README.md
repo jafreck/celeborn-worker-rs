@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/ci.yml)
 [![Release](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/release.yml/badge.svg)](https://github.com/jafreck/celeborn-worker-rs/actions/workflows/release.yml)
+[![Apache Celeborn: 0.7.0](https://img.shields.io/badge/Apache%20Celeborn-0.7.0-orange.svg)](https://github.com/apache/celeborn/releases/tag/v0.7.0)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 A 100% safe-Rust drop-in replacement for the **[Apache Celeborn](https://github.com/apache/celeborn) 0.7.0 Worker**, wire-compatible with unchanged JVM Masters, JVM Workers, and existing Spark, Flink, MapReduce, Tez, and C++ clients.
@@ -41,6 +42,7 @@ Common options (`celeborn-worker --help`):
 - `-p, --port PORT` — Port to listen on (default: random)
 - `--internal-port PORT` — Port for internal communication (default: random)
 - `--properties-file FILE` — Path to a Celeborn properties file (default: `conf/celeborn-defaults.conf`)
+- `-V, --version` — Print `celeborn-worker` and compatible Apache Celeborn version
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for local development checks and contribution guidelines.
 
