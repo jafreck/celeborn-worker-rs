@@ -34,7 +34,7 @@ use crate::proto::pb::MessageType;
 use crate::proto::TransportMessage;
 use parking_lot::{Mutex, RwLock};
 use prost::Message as ProstMessage;
-use rand::RngCore;
+use rand::Rng;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
