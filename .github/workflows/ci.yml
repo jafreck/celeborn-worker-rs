@@ -27,12 +27,10 @@ jobs:
       - run: cargo fmt --all --check
 
   msrv:
-    name: MSRV (1.95)
+    name: MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
       - name: Check MSRV
@@ -47,12 +45,6 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
-      - name: Install protoc (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - name: Install protoc (macOS)
-        if: runner.os == 'macOS'
-        run: brew install protobuf
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -76,18 +68,12 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-      - name: Cargo Audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
   package:
     name: Cargo Package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Verify crate package

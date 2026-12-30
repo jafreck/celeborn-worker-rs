@@ -22,10 +22,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::common::conf::CelebornConf;
 use crate::common::config_entry::TimeUnit;
 use crate::common::{CelebornError, Result};
-use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle as TokioJoinHandle;
 use tracing::{error, info, warn};
@@ -49,13 +49,13 @@ pub type SinkFactory =
 
 /// Regex matching sink entries within an instance's metrics properties (`^sink\.(.+)\.(.+)$`),
 /// matching `MetricsSystem.SINK_REGEX`.
-pub static SINK_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^sink\.(.+)\.(.+)$").expect("valid SINK_REGEX"));
+pub static SINK_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^sink\.(.+)\.(.+)$").expect("valid SINK_REGEX"));
 
 /// Regex matching static source entries within an instance's metrics properties
 /// (`^org\.apache\.celeborn\.common\.metrics\.source\.(.+)\.(.+)$`),
 /// matching `MetricsSystem.SOURCE_REGEX`.
-pub static SOURCE_REGEX: Lazy<Regex> = Lazy::new(|| {
+pub static SOURCE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^org\.apache\.celeborn\.common\.metrics\.source\.(.+)\.(.+)$")
         .expect("valid SOURCE_REGEX")
 });

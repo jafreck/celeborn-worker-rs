@@ -21,10 +21,10 @@ use crate::common::conf::{entries, load_properties_from_file, CelebornConf};
 use crate::common::config_entry::TimeUnit;
 use crate::common::{CelebornError, Result};
 use dashmap::DashMap;
-use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 use serde::{Serialize, Serializer};
+use std::sync::LazyLock;
 use tracing::{error, warn};
 
 /// Ordered map of metric label key-value pairs.
@@ -33,11 +33,11 @@ pub type Labels = BTreeMap<String, String>;
 /// Ordered map of string key-value properties (mirrors `java.util.Properties`).
 pub type Properties = BTreeMap<String, String>;
 
-static INSTANCE_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(\*|[a-zA-Z]+)\.(.+)$").expect("valid instance regex"));
+static INSTANCE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\*|[a-zA-Z]+)\.(.+)$").expect("valid instance regex"));
 
-static NON_ALNUM_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[^a-zA-Z0-9]").expect("valid normalize regex"));
+static NON_ALNUM_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9]").expect("valid normalize regex"));
 
 const DEFAULT_MASTER_HTTP_PORT: i32 = 9098;
 const DEFAULT_WORKER_HTTP_PORT: i32 = 9096;

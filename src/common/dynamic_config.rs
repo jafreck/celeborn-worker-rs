@@ -21,9 +21,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::proto::domain::{StorageQuota, UserTrafficQuota, WorkerTagsMeta, WorkerTrafficQuota};
-use once_cell::sync::Lazy;
 use parking_lot::{Condvar, Mutex, RwLock};
+use saphyr::{LoadableYamlNode, Mapping as YamlMapping, Scalar as YamlScalar, Yaml};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::sync::LazyLock;
 use tracing::{error, warn};
 
 use crate::common::conf::{entries as conf_entries, CelebornConf};
@@ -58,7 +60,7 @@ pub type ConfigUpdateListener = Arc<dyn Fn() + Send + Sync>;
 pub mod dynamic_entries {
     use super::*;
 
-    pub static CLUSTER_QUOTA_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static CLUSTER_QUOTA_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.cluster.enabled")
             .categories(["quota", "master"])
             .doc("Whether to enable cluster-level quota.")
@@ -67,7 +69,7 @@ pub mod dynamic_entries {
             .create_with_default(true)
     });
 
-    pub static TENANT_QUOTA_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static TENANT_QUOTA_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.tenant.enabled")
             .categories(["quota", "master"])
             .doc("Whether to enable tenant-level quota.")
@@ -76,7 +78,7 @@ pub mod dynamic_entries {
             .create_with_default(true)
     });
 
-    pub static USER_QUOTA_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static USER_QUOTA_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.user.enabled")
             .categories(["quota", "master"])
             .doc("Whether to enable user-level quota.")
@@ -85,7 +87,7 @@ pub mod dynamic_entries {
             .create_with_default(true)
     });
 
-    pub static QUOTA_INTERRUPT_SHUFFLE_ENABLED: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static QUOTA_INTERRUPT_SHUFFLE_ENABLED: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.interruptShuffle.enabled")
             .categories(["quota", "client"])
             .doc("Whether to enable interrupt shuffle when quota exceeds.")
@@ -94,7 +96,7 @@ pub mod dynamic_entries {
             .create_with_default(false)
     });
 
-    pub static QUOTA_TENANT_DISK_BYTES_WRITTEN: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_TENANT_DISK_BYTES_WRITTEN: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.tenant.diskBytesWritten")
             .categories(["quota"])
             .dynamic()
@@ -104,7 +106,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_TENANT_DISK_FILE_COUNT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_TENANT_DISK_FILE_COUNT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.tenant.diskFileCount")
             .categories(["quota"])
             .dynamic()
@@ -114,7 +116,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_TENANT_HDFS_BYTES_WRITTEN: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_TENANT_HDFS_BYTES_WRITTEN: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.tenant.hdfsBytesWritten")
             .categories(["quota"])
             .dynamic()
@@ -124,7 +126,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_TENANT_HDFS_FILE_COUNT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_TENANT_HDFS_FILE_COUNT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.tenant.hdfsFileCount")
             .categories(["quota"])
             .dynamic()
@@ -134,7 +136,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_CLUSTER_DISK_BYTES_WRITTEN: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_CLUSTER_DISK_BYTES_WRITTEN: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.cluster.diskBytesWritten")
             .categories(["quota"])
             .dynamic()
@@ -144,7 +146,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_CLUSTER_DISK_FILE_COUNT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_CLUSTER_DISK_FILE_COUNT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.cluster.diskFileCount")
             .categories(["quota"])
             .dynamic()
@@ -154,7 +156,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_CLUSTER_HDFS_BYTES_WRITTEN: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_CLUSTER_HDFS_BYTES_WRITTEN: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.cluster.hdfsBytesWritten")
             .categories(["quota"])
             .dynamic()
@@ -164,7 +166,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_CLUSTER_HDFS_FILE_COUNT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_CLUSTER_HDFS_FILE_COUNT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.cluster.hdfsFileCount")
             .categories(["quota"])
             .dynamic()
@@ -174,7 +176,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_USER_DISK_BYTES_WRITTEN: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_USER_DISK_BYTES_WRITTEN: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.user.diskBytesWritten")
             .categories(["quota"])
             .dynamic()
@@ -184,7 +186,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_USER_DISK_FILE_COUNT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_USER_DISK_FILE_COUNT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.user.diskFileCount")
             .categories(["quota"])
             .dynamic()
@@ -194,7 +196,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_USER_HDFS_BYTES_WRITTEN: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_USER_HDFS_BYTES_WRITTEN: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.user.hdfsBytesWritten")
             .categories(["quota"])
             .dynamic()
@@ -204,7 +206,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static QUOTA_USER_HDFS_FILE_COUNT: Lazy<ConfigEntry<i64>> = Lazy::new(|| {
+    pub static QUOTA_USER_HDFS_FILE_COUNT: LazyLock<ConfigEntry<i64>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.quota.user.hdfsFileCount")
             .categories(["quota"])
             .dynamic()
@@ -214,7 +216,7 @@ pub mod dynamic_entries {
             .create_with_default(i64::MAX)
     });
 
-    pub static TAGS_EXPR: Lazy<ConfigEntry<String>> = Lazy::new(|| {
+    pub static TAGS_EXPR: LazyLock<ConfigEntry<String>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.tags.tagsExpr")
             .categories(["master", "client"])
             .dynamic()
@@ -224,7 +226,7 @@ pub mod dynamic_entries {
             .create_with_default(String::new())
     });
 
-    pub static PREFER_CLIENT_TAGS_EXPR: Lazy<ConfigEntry<bool>> = Lazy::new(|| {
+    pub static PREFER_CLIENT_TAGS_EXPR: LazyLock<ConfigEntry<bool>> = LazyLock::new(|| {
         ConfigBuilder::new("celeborn.tags.preferClientTagsExpr")
             .categories(["master"])
             .dynamic()
@@ -2103,7 +2105,7 @@ fn parse_dynamic_config_yaml(
     yaml_str: &str,
     base: &BaseConfigServiceImpl,
 ) -> Result<ParsedDynamicYaml> {
-    let root: serde_yaml::Value = serde_yaml::from_str(yaml_str).map_err(|e| {
+    let docs = Yaml::load_from_str(yaml_str).map_err(|e| {
         CelebornError::invalid_config(format!("Failed to parse dynamic config YAML: {e}"))
     })?;
 
@@ -2112,8 +2114,17 @@ fn parse_dynamic_config_yaml(
     let mut tenant_configs: HashMap<String, Arc<TenantConfig>> = HashMap::new();
     let mut tenant_user_configs: HashMap<(String, String), Arc<TenantConfig>> = HashMap::new();
 
+    let Some(root) = docs.into_iter().next() else {
+        return Ok(ParsedDynamicYaml {
+            system_configs,
+            system_tags,
+            tenant_configs,
+            tenant_user_configs,
+        });
+    };
+
     let entries = match root {
-        serde_yaml::Value::Null => {
+        Yaml::Value(YamlScalar::Null) => {
             return Ok(ParsedDynamicYaml {
                 system_configs,
                 system_tags,
@@ -2121,7 +2132,7 @@ fn parse_dynamic_config_yaml(
                 tenant_user_configs,
             })
         }
-        serde_yaml::Value::Sequence(seq) => seq,
+        Yaml::Sequence(seq) => seq,
         _ => {
             return Err(CelebornError::invalid_config(
                 "Dynamic config YAML root must be a sequence of config entries",
@@ -2129,7 +2140,7 @@ fn parse_dynamic_config_yaml(
         }
     };
 
-    for entry in entries {
+    for entry in &entries {
         let Some(map) = entry.as_mapping() else {
             return Err(CelebornError::invalid_config(
                 "Each dynamic config YAML entry must be a mapping",
@@ -2225,28 +2236,58 @@ fn parse_dynamic_config_yaml(
     })
 }
 
-fn mapping_get<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a serde_yaml::Value> {
-    map.get(serde_yaml::Value::String(key.to_string()))
+fn mapping_get<'a, 'input>(
+    map: &'a YamlMapping<'input>,
+    key: &'input str,
+) -> Option<&'a Yaml<'input>> {
+    map.get(&Yaml::Value(YamlScalar::String(Cow::Borrowed(key))))
 }
 
-fn mapping_get_scalar_string(map: &serde_yaml::Mapping, key: &str) -> Option<String> {
+fn mapping_get_scalar_string<'input>(
+    map: &YamlMapping<'input>,
+    key: &'input str,
+) -> Option<String> {
     mapping_get(map, key).and_then(yaml_scalar_to_string)
 }
 
-fn yaml_scalar_to_string(val: &serde_yaml::Value) -> Option<String> {
+fn yaml_to_json(val: &Yaml<'_>) -> serde_json::Value {
     match val {
-        serde_yaml::Value::Null => None,
-        serde_yaml::Value::Bool(b) => Some(b.to_string()),
-        serde_yaml::Value::Number(n) => Some(n.to_string()),
-        serde_yaml::Value::String(s) => Some(s.clone()),
-        serde_yaml::Value::Tagged(tagged) => yaml_scalar_to_string(&tagged.value),
-        serde_yaml::Value::Sequence(_) | serde_yaml::Value::Mapping(_) => {
-            serde_json::to_string(val).ok()
+        Yaml::Value(YamlScalar::Null) | Yaml::BadValue | Yaml::Alias(_) => serde_json::Value::Null,
+        Yaml::Value(YamlScalar::Boolean(b)) => serde_json::Value::Bool(*b),
+        Yaml::Value(YamlScalar::Integer(i)) => serde_json::Value::Number((*i).into()),
+        Yaml::Value(YamlScalar::FloatingPoint(f)) => serde_json::Number::from_f64(f.into_inner())
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Yaml::Value(YamlScalar::String(s)) => serde_json::Value::String(s.to_string()),
+        Yaml::Representation(s, _, _) => serde_json::Value::String(s.to_string()),
+        Yaml::Tagged(_, inner) => yaml_to_json(inner),
+        Yaml::Sequence(seq) => serde_json::Value::Array(seq.iter().map(yaml_to_json).collect()),
+        Yaml::Mapping(map) => {
+            let mut obj = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if let Some(key) = yaml_scalar_to_string(k) {
+                    obj.insert(key, yaml_to_json(v));
+                }
+            }
+            serde_json::Value::Object(obj)
         }
     }
 }
 
-fn extract_string_map(val: &serde_yaml::Value) -> Result<HashMap<String, String>> {
+fn yaml_scalar_to_string(val: &Yaml<'_>) -> Option<String> {
+    match val {
+        Yaml::Value(YamlScalar::Null) | Yaml::BadValue | Yaml::Alias(_) => None,
+        Yaml::Value(YamlScalar::Boolean(b)) => Some(b.to_string()),
+        Yaml::Value(YamlScalar::Integer(i)) => Some(i.to_string()),
+        Yaml::Value(YamlScalar::FloatingPoint(f)) => Some(f.into_inner().to_string()),
+        Yaml::Value(YamlScalar::String(s)) => Some(s.to_string()),
+        Yaml::Representation(s, _, _) => Some(s.to_string()),
+        Yaml::Tagged(_, inner) => yaml_scalar_to_string(inner),
+        Yaml::Sequence(_) | Yaml::Mapping(_) => serde_json::to_string(&yaml_to_json(val)).ok(),
+    }
+}
+
+fn extract_string_map(val: &Yaml<'_>) -> Result<HashMap<String, String>> {
     if val.is_null() {
         return Ok(HashMap::new());
     }
@@ -2267,7 +2308,7 @@ fn extract_string_map(val: &serde_yaml::Value) -> Result<HashMap<String, String>
     Ok(out)
 }
 
-fn extract_tags_map(val: &serde_yaml::Value) -> Result<HashMap<String, HashSet<String>>> {
+fn extract_tags_map(val: &Yaml<'_>) -> Result<HashMap<String, HashSet<String>>> {
     if val.is_null() {
         return Ok(HashMap::new());
     }
@@ -2322,8 +2363,8 @@ impl ConfigStore for FsConfigStoreImpl {
 // ---------------------------------------------------------------------------
 
 static INSTANCE: Mutex<Option<Arc<dyn ConfigService>>> = Mutex::new(None);
-static REGISTERED_STORES: Lazy<RwLock<Vec<Arc<dyn ConfigStore>>>> =
-    Lazy::new(|| RwLock::new(vec![Arc::new(FsConfigStoreImpl)]));
+static REGISTERED_STORES: LazyLock<RwLock<Vec<Arc<dyn ConfigStore>>>> =
+    LazyLock::new(|| RwLock::new(vec![Arc::new(FsConfigStoreImpl)]));
 
 /// Factory for creating and managing the singleton [`ConfigService`] instance
 /// (`DynamicConfigServiceFactory.java`).

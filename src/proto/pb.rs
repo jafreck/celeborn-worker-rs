@@ -1,9 +1,12 @@
 //! Generated protobuf definitions from `proto/TransportMessages.proto`.
+//!
+//! Checked into [`generated`] so building and installing `celeborn-worker-rs`
+//! does not require an external `protoc` binary. Regenerate with `prost-build`
+//! (`config.bytes(["."])`) whenever `proto/TransportMessages.proto` changes.
 
 #[allow(clippy::all)]
-pub mod generated {
-    include!(concat!(env!("OUT_DIR"), "/_.rs"));
-}
+#[path = "generated.rs"]
+pub mod generated;
 
 pub use generated::*;
 

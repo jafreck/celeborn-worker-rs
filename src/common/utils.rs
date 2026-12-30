@@ -48,12 +48,13 @@ use crate::proto::pb::{pb_worker_status, WorkerEventType};
 use crate::proto::pb_serde::WorkerResource;
 use byteorder::{BigEndian, ByteOrder};
 use bytes::{BufMut, Bytes, BytesMut};
-use chrono::{DateTime, Local, TimeZone, Utc};
 use dashmap::DashMap;
-use once_cell::sync::Lazy;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use parking_lot::{Condvar, Mutex, RwLock};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -1475,8 +1476,8 @@ pub struct ShutdownHookManager {
     next_id: AtomicU64,
 }
 
-static GLOBAL_SHUTDOWN_HOOK_MANAGER: Lazy<ShutdownHookManager> =
-    Lazy::new(ShutdownHookManager::new);
+static GLOBAL_SHUTDOWN_HOOK_MANAGER: LazyLock<ShutdownHookManager> =
+    LazyLock::new(ShutdownHookManager::new);
 
 impl Default for ShutdownHookManager {
     fn default() -> Self {
@@ -1755,8 +1756,8 @@ pub struct SignalRegistry {
     handlers: Mutex<HashMap<PosixSignal, Vec<SignalAction>>>,
 }
 
-static GLOBAL_SIGNAL_REGISTRY: Lazy<Arc<SignalRegistry>> =
-    Lazy::new(|| Arc::new(SignalRegistry::new()));
+static GLOBAL_SIGNAL_REGISTRY: LazyLock<Arc<SignalRegistry>> =
+    LazyLock::new(|| Arc::new(SignalRegistry::new()));
 
 impl Default for SignalRegistry {
     fn default() -> Self {
@@ -3184,8 +3185,8 @@ pub struct LoggerRegistry {
     reload_hook: RwLock<Option<ReloadHook>>,
 }
 
-static GLOBAL_LOGGER_REGISTRY: Lazy<LoggerRegistry> =
-    Lazy::new(|| LoggerRegistry::with_config(LoggingConfig::from_env_or_default()));
+static GLOBAL_LOGGER_REGISTRY: LazyLock<LoggerRegistry> =
+    LazyLock::new(|| LoggerRegistry::with_config(LoggingConfig::from_env_or_default()));
 
 impl Default for LoggerRegistry {
     fn default() -> Self {
@@ -3326,9 +3327,9 @@ pub trait Logging {
 // Utils
 // ============================================================================
 
-static CUSTOM_HOSTNAME: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
+static CUSTOM_HOSTNAME: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
 
-static HOST_PORT_CACHE: Lazy<DashMap<String, (String, i32)>> = Lazy::new(DashMap::new);
+static HOST_PORT_CACHE: LazyLock<DashMap<String, (String, i32)>> = LazyLock::new(DashMap::new);
 
 #[inline]
 fn is_link_local(ip: IpAddr) -> bool {
@@ -3562,25 +3563,15 @@ impl Utils {
 
     /// Formats an epoch-millisecond timestamp using `yyyy-MM-dd'T'HH:mm:ss.SSSZ` (local offset).
     pub fn format_timestamp(timestamp_ms: i64) -> String {
-        match Local.timestamp_millis_opt(timestamp_ms).single() {
-            Some(dt) => dt.format("%Y-%m-%dT%H:%M:%S%.3f%z").to_string(),
-            None => {
-                let dt: DateTime<Utc> = Utc
-                    .timestamp_millis_opt(timestamp_ms)
-                    .single()
-                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-                dt.format("%Y-%m-%dT%H:%M:%S%.3f+0000").to_string()
-            }
-        }
+        let ts = Timestamp::from_millisecond(timestamp_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+        let zoned = ZonedDateTime::new(ts, TimeZone::system());
+        zoned.strftime("%Y-%m-%dT%H:%M:%S.%3f%z").to_string()
     }
 
     /// Formats an epoch-millisecond timestamp in UTC (`yyyy-MM-dd'T'HH:mm:ss.SSS+0000`).
     pub fn format_timestamp_utc(timestamp_ms: i64) -> String {
-        let dt = Utc
-            .timestamp_millis_opt(timestamp_ms)
-            .single()
-            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-        dt.format("%Y-%m-%dT%H:%M:%S%.3f+0000").to_string()
+        let ts = Timestamp::from_millisecond(timestamp_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+        ts.strftime("%Y-%m-%dT%H:%M:%S.%3f+0000").to_string()
     }
 
     /// Joins string slices with `sep`.
@@ -5474,7 +5465,7 @@ mod tests {
 
     #[test]
     fn unified_host_resolution_ipv6_env_custom_hostname_and_master_advertise() {
-        static HOST_TEST_GUARD: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+        static HOST_TEST_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
         let _serial = HOST_TEST_GUARD.lock();
 
         struct CustomHostReset;

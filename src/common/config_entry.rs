@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 use crate::common::error::{CelebornError, Result};
 
@@ -211,12 +211,13 @@ impl TimeUnit {
 // Parsing & formatting helpers (JavaUtils / ConfigHelpers / Utils)
 // ---------------------------------------------------------------------------
 
-static TIME_STRING_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^(-?[0-9]+)([a-z]+)?$").expect("valid time regex"));
-static BYTE_STRING_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^([0-9]+)([a-z]+)?$").expect("valid byte regex"));
-static BYTE_STRING_FRACTION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^([0-9]+\.[0-9]+)([a-z]+)?$").expect("valid byte fraction regex"));
+static TIME_STRING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(-?[0-9]+)([a-z]+)?$").expect("valid time regex"));
+static BYTE_STRING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]+)([a-z]+)?$").expect("valid byte regex"));
+static BYTE_STRING_FRACTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([0-9]+\.[0-9]+)([a-z]+)?$").expect("valid byte fraction regex")
+});
 
 fn lookup_time_suffix(suffix: &str) -> Option<TimeUnit> {
     match suffix {
@@ -720,7 +721,7 @@ impl ConfigRegistry {
     }
 }
 
-static GLOBAL_CONFIG_REGISTRY: Lazy<ConfigRegistry> = Lazy::new(ConfigRegistry::new);
+static GLOBAL_CONFIG_REGISTRY: LazyLock<ConfigRegistry> = LazyLock::new(ConfigRegistry::new);
 
 /// Returns the process-wide default [`ConfigRegistry`].
 pub fn global_config_registry() -> &'static ConfigRegistry {
@@ -741,8 +742,8 @@ pub fn find_entry(key: &str) -> Option<ConfigEntryMeta> {
 // ConfigReader
 // ---------------------------------------------------------------------------
 
-static REF_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\$\{(?:(\w+?):)?(\S+?)\}").expect("valid ref regex"));
+static REF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{(?:(\w+?):)?(\S+?)\}").expect("valid ref regex"));
 
 /// Reads configuration values from bound [`ConfigProvider`]s and performs `${prefix:name}`
 /// variable substitution with circular-reference detection.
