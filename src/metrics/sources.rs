@@ -19,7 +19,7 @@ use crate::common::utils::Utils;
 use crate::proto::domain::RpcNameConstants;
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
-use rand::Rng;
+use rand::RngExt;
 use tracing::{debug, info, warn};
 
 use crate::metrics::core::{AbstractSource, Labels, MetricRegistry, Role, Snapshot, Source};

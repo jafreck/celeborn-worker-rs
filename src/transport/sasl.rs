@@ -35,7 +35,7 @@ use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use md5::{Digest, Md5};
 use parking_lot::{Mutex, RwLock};
-use rand::RngCore;
+use rand::Rng;
 use thiserror::Error;
 use tracing::{debug, error, trace};
 
