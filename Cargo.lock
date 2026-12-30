@@ -288,7 +288,7 @@ dependencies = [
  "percent-encoding",
  "prost 0.13.5",
  "prost-build",
- "rand 0.9.5",
+ "rand 0.10.5",
  "redb",
  "regex",
  "reqwest",
