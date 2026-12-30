@@ -2873,7 +2873,7 @@ impl HadoopBasedIdentityProvider {
 
 impl IdentityProvider for HadoopBasedIdentityProvider {
     fn provide(&self) -> Result<UserIdentifier> {
-        let user = whoami::username();
+        let user = whoami::username().unwrap_or_default();
         let username = if user.is_empty() {
             DEFAULT_USERNAME.to_string()
         } else {
@@ -2945,7 +2945,7 @@ impl ContainerInfoProvider for DefaultContainerInfoProvider {
             container_address: Utils::get_host_name(true),
             container_data_center: DEFAULT_CONTAINER_DATA_CENTER.to_string(),
             container_availability_zone: DEFAULT_CONTAINER_AVAILABILITY_ZONE.to_string(),
-            container_user: whoami::username(),
+            container_user: whoami::username().unwrap_or_default(),
             container_cluster: DEFAULT_CONTAINER_CLUSTER.to_string(),
             container_tags: Vec::new(),
         }
