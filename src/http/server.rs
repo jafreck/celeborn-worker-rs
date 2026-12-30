@@ -10,7 +10,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
-use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -35,6 +34,7 @@ use hyper_util::server::conn::auto;
 use p12_keystore::KeyStore;
 use rustls::crypto::aws_lc_rs;
 use rustls::ServerConfig;
+use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -641,8 +641,7 @@ fn load_pem_identity(
     raw: &[u8],
     path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), HttpServerError> {
-    let mut cert_reader = BufReader::new(raw);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(raw)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| {
             HttpServerError::Tls(format!(
@@ -657,20 +656,21 @@ fn load_pem_identity(
         )));
     }
 
-    let mut key_reader = BufReader::new(raw);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|err| {
-            HttpServerError::Tls(format!(
-                "Failed to parse PEM private key from '{}': {err}",
-                path.display()
-            ))
-        })?
-        .ok_or_else(|| {
-            HttpServerError::Tls(format!(
+    let key = match PrivateKeyDer::from_pem_slice(raw) {
+        Ok(key) => key,
+        Err(PemError::NoItemsFound) => {
+            return Err(HttpServerError::Tls(format!(
                 "PEM file '{}' contains no private key",
                 path.display()
-            ))
-        })?;
+            )));
+        }
+        Err(err) => {
+            return Err(HttpServerError::Tls(format!(
+                "Failed to parse PEM private key from '{}': {err}",
+                path.display()
+            )));
+        }
+    };
 
     Ok((certs, key))
 }
@@ -1909,14 +1909,11 @@ VLyrgbIrAy60MFKjSoDtPUKlsZ6hRANCAATnEML7QEqGPFsTDRgejvzEXA2mi0M4
 
     fn build_pkcs12_jks(dir: &TempDir, filename: &str, password: &str) -> std::path::PathBuf {
         let chain_pem = format!("{TEST_LEAF_CERT_PEM}{TEST_CA_CERT_PEM}");
-        let mut cert_reader = BufReader::new(chain_pem.as_bytes());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let mut key_reader = BufReader::new(TEST_LEAF_KEY_PEM.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .unwrap()
-            .unwrap();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_LEAF_KEY_PEM.as_bytes()).unwrap();
 
         let p12_chain: Vec<P12Certificate> = certs
             .iter()
@@ -1946,10 +1943,10 @@ VLyrgbIrAy60MFKjSoDtPUKlsZ6hRANCAATnEML7QEqGPFsTDRgejvzEXA2mi0M4
     fn test_tls_connector(
         versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
     ) -> TlsConnector {
-        let mut cert_reader = BufReader::new(TEST_CA_CERT_PEM.as_bytes());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(TEST_CA_CERT_PEM.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certs[0].clone()).unwrap();

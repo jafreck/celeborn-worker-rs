@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a bug, wire-compatibility issue, or crash in celeborn-worker-rs
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Steps, configuration properties, or command used to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/arch, celeborn-worker-rs version/commit, Apache Celeborn Master/Client version, storage tier (memory/disk/HDFS/S3), and security mode (plain/mTLS/SASL).
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Output
+      description: Relevant worker or client logs (redact secrets/tokens).
+      render: text

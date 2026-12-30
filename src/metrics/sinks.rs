@@ -1909,7 +1909,10 @@ mod tests {
         assert_eq!(sink.scrape_interval_ms(), 20);
 
         sink.start();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while src.get_all_metrics_num() > 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         sink.stop();
 
         // Timer queue must have been drained by the periodic scrape.
@@ -1943,7 +1946,10 @@ mod tests {
         src.start_timer("FetchChunkTime", "k2");
         src.stop_timer("FetchChunkTime", "k2");
         sink.start();
-        std::thread::sleep(Duration::from_millis(70));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while src.get_all_metrics_num() > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
         sink.stop();
         assert!(src.get_and_clear_timer_metrics().is_empty());
     }

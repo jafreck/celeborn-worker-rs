@@ -478,7 +478,16 @@ fn sign_sigv4_request(
 }
 
 fn escape_xml_text(s: &str) -> String {
-    quick_xml::escape::minimal_escape(s).into_owned()
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn xml_child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<String> {

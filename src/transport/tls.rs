@@ -31,6 +31,7 @@ use rustls::crypto::aws_lc_rs::cipher_suite;
 use rustls::crypto::{
     verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms,
 };
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
@@ -348,24 +349,28 @@ pub fn load_keystore_from_bytes(
 }
 
 fn load_pem_keystore(bytes: &[u8]) -> Result<KeyMaterial, TlsError> {
-    let mut cert_reader = io::Cursor::new(bytes);
-    let cert_chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| TlsError::KeyStoreLoad {
             path: None,
             message: format!("failed to parse PEM certificates: {e}"),
         })?;
 
-    let mut key_reader = io::Cursor::new(bytes);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| TlsError::KeyStoreLoad {
-            path: None,
-            message: format!("failed to parse PEM private key: {e}"),
-        })?
-        .ok_or_else(|| TlsError::KeyStoreLoad {
-            path: None,
-            message: "PEM keystore does not contain a private key".to_string(),
-        })?;
+    let private_key = match PrivateKeyDer::from_pem_slice(bytes) {
+        Ok(key) => key,
+        Err(PemError::NoItemsFound) => {
+            return Err(TlsError::KeyStoreLoad {
+                path: None,
+                message: "PEM keystore does not contain a private key".to_string(),
+            });
+        }
+        Err(e) => {
+            return Err(TlsError::KeyStoreLoad {
+                path: None,
+                message: format!("failed to parse PEM private key: {e}"),
+            });
+        }
+    };
 
     KeyMaterial::new(cert_chain, private_key)
 }
@@ -403,8 +408,7 @@ pub fn load_truststore_from_bytes(
         });
     }
     if looks_like_pem(bytes) {
-        let mut reader = io::Cursor::new(bytes);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(bytes)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| TlsError::TrustStoreLoad {
                 path: None,
@@ -2536,7 +2540,11 @@ mod tests {
 
         // Corrupt the truststore file on disk: reloader must keep using CA-1!
         fs::write(&ts_path, b"corrupted-not-pkcs12-data").unwrap();
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        let corrupt_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while mgr.needs_reload_check_counts() < 1 && tokio::time::Instant::now() < corrupt_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(mgr.reload_count(), 0);
         assert!(mgr.needs_reload_check_counts() >= 1);
         let (r1_still, s1_still) = run_tls_echo(&server1, &client, "localhost").await;

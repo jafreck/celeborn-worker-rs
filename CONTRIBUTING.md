@@ -9,7 +9,7 @@ Thank you for your interest in contributing to `celeborn-worker-rs`.
 
 ## Engineering Standards
 
-- **100% safe Rust:** `unsafe_code = "forbid"` is enforced at the workspace level; do not introduce `unsafe` blocks or FFI bindings.
+- **100% safe Rust:** `unsafe_code = "forbid"` is enforced across the crate; do not introduce `unsafe` blocks or FFI bindings.
 - **Wire compatibility:** Keep RPC, transport framing, serialization, REST `/api/v1/*`, and storage layouts wire-compatible with upstream [Apache Celeborn 0.7.0](https://github.com/apache/celeborn).
 - **Formatting and lints:** Every change must pass `cargo fmt`, `cargo clippy`, and `cargo test` with zero warnings.
 
@@ -34,5 +34,5 @@ cargo deny check
 ## Pull Request Process
 
 1. Branch from `main` with a focused change and matching unit tests.
-2. Ensure all CI checks (`Format`, `Check & Test`, `Supply Chain Audit`, `Cargo Package`) pass.
+2. Ensure all CI checks (`Format`, `MSRV`, `Check & Test`, `Supply Chain Audit`, `Cargo Package`) pass.
 3. Open a pull request describing the motivation, wire-compatibility impact, and verification performed.
