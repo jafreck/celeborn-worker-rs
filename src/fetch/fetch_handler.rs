@@ -181,38 +181,45 @@ fn storage_metrics_for_kind(
     }
 }
 
-/// RAII guard guaranteeing `WorkerSource::stop_timer` runs on every exit path.
+/// RAII guard recording elapsed duration to [`WorkerSource`] on drop or explicit [`Self::stop`]
+/// without heap-allocated timer keys or active-timer map churn on the hot path.
 struct TimerGuard {
     source: Arc<WorkerSource>,
     metric_name: &'static str,
-    key: String,
-    stopped: bool,
+    start: Option<Instant>,
 }
 
 impl TimerGuard {
-    fn start(source: Arc<WorkerSource>, metric_name: &'static str, key: String) -> Self {
-        source.start_timer(metric_name, &key);
+    #[inline]
+    fn start(source: Arc<WorkerSource>, metric_name: &'static str) -> Self {
+        let start = source.should_sample_timer().then(Instant::now);
         Self {
             source,
             metric_name,
-            key,
-            stopped: false,
+            start,
         }
     }
 
+    #[inline]
+    fn start_time_or_now(&self) -> Instant {
+        self.start.unwrap_or_else(Instant::now)
+    }
+
+    #[inline]
     fn stop(mut self) {
-        if !self.stopped {
-            self.stopped = true;
-            self.source.stop_timer(self.metric_name, &self.key);
+        if let Some(start) = self.start.take() {
+            self.source
+                .record_timer_duration(self.metric_name, start.elapsed());
         }
     }
 }
 
 impl Drop for TimerGuard {
+    #[inline]
     fn drop(&mut self) {
-        if !self.stopped {
-            self.stopped = true;
-            self.source.stop_timer(self.metric_name, &self.key);
+        if let Some(start) = self.start.take() {
+            self.source
+                .record_timer_duration(self.metric_name, start.elapsed());
         }
     }
 }
@@ -716,10 +723,10 @@ impl FetchHandler {
         &self,
         client: &TransportClient,
         stream_chunk_slice: StreamChunkSlice,
-        req_desc: String,
+        _req_desc: String,
     ) {
         self.inner
-            .handle_chunk_fetch_request(client, stream_chunk_slice, req_desc);
+            .handle_chunk_fetch_request(client, stream_chunk_slice);
     }
 
     /// Handles a `PbReadReducerPartitionEnd` RPC request, replying with a
@@ -1025,11 +1032,7 @@ impl FetchHandlerInner {
                 match chunk_fetch_req.stream_chunk_slice {
                     Some(pb_slice) => {
                         let slice = StreamChunkSlice::from_proto(&pb_slice);
-                        let req_desc = format!(
-                            "RpcRequest[requestId={},slice={}]",
-                            rpc_request.request_id, slice
-                        );
-                        self.handle_chunk_fetch_request(client, slice, req_desc);
+                        self.handle_chunk_fetch_request(client, slice);
                         Ok(())
                     }
                     None => {
@@ -1552,7 +1555,7 @@ impl FetchHandlerInner {
         self: &Arc<Self>,
         client: &TransportClient,
         open_stream_list: PbOpenStreamList,
-        rpc_request_id: i64,
+        _rpc_request_id: i64,
         callback: Arc<dyn RpcResponseCallback>,
     ) -> CelebornResult<()> {
         let shuffle_key = open_stream_list.shuffle_key;
@@ -1572,15 +1575,10 @@ impl FetchHandlerInner {
             )));
         }
 
-        let channel_id = channel_id_for_client(client);
-        self.worker_source
-            .record_app_active_connection(&channel_id, &shuffle_key);
-        let open_stream_request_id =
-            Utils::make_open_stream_request_id(&shuffle_key, &channel_id, rpc_request_id);
+        self.record_app_active_connection(client, &shuffle_key);
         let timer = TimerGuard::start(
             Arc::clone(&self.worker_source),
             WorkerSource::OPEN_STREAM_TIME,
-            open_stream_request_id,
         );
 
         // Run the non-blocking needs_sort decision for every entry first so any entry requiring
@@ -1681,22 +1679,17 @@ impl FetchHandlerInner {
         start_index: i32,
         end_index: i32,
         initial_credit: i32,
-        rpc_request_id: i64,
+        _rpc_request_id: i64,
         is_legacy: bool,
         read_local_shuffle: bool,
         callback: Arc<dyn RpcResponseCallback>,
     ) -> CelebornResult<()> {
         self.check_auth_for_shuffle_key(client, &shuffle_key)?;
 
-        let channel_id = channel_id_for_client(client);
-        self.worker_source
-            .record_app_active_connection(&channel_id, &shuffle_key);
-        let request_id =
-            Utils::make_open_stream_request_id(&shuffle_key, &channel_id, rpc_request_id);
+        self.record_app_active_connection(client, &shuffle_key);
         let timer = TimerGuard::start(
             Arc::clone(&self.worker_source),
             WorkerSource::OPEN_STREAM_TIME,
-            request_id,
         );
 
         let raw_info = match self.get_raw_file_info(&shuffle_key, &file_name) {
@@ -1940,13 +1933,21 @@ impl FetchHandlerInner {
     // Stream End, ReadAddCredit, NotifyRequiredSegment, ReadReducerPartitionEnd
     // -----------------------------------------------------------------------
 
+    #[inline]
+    fn record_app_active_connection(&self, client: &TransportClient, shuffle_key: &str) {
+        if self.worker_source.is_metrics_app_level_enabled() {
+            let channel_id = channel_id_for_client(client);
+            self.worker_source
+                .record_app_active_connection(&channel_id, shuffle_key);
+        }
+    }
+
     fn handle_end_stream_from_client(
         &self,
         client: &TransportClient,
         stream_id: i64,
         stream_type: StreamType,
     ) -> CelebornResult<()> {
-        let channel_id = channel_id_for_client(client);
         match stream_type {
             StreamType::ChunkStream => {
                 if let Some(existing) = self.chunk_stream_manager.get_stream_state(stream_id) {
@@ -1956,8 +1957,7 @@ impl FetchHandlerInner {
                 {
                     let shuffle_key = stream_state.shuffle_key();
                     let file_name = stream_state.file_name();
-                    self.worker_source
-                        .record_app_active_connection(&channel_id, shuffle_key);
+                    self.record_app_active_connection(client, shuffle_key);
 
                     // Release stream pin on the exact FileInfo instance pinned at OpenStream time
                     // (observed by PartitionFilesSorter cleaner even if file_info_cache was replaced).
@@ -1984,8 +1984,7 @@ impl FetchHandlerInner {
                     self.credit_stream_manager.get_stream_shuffle_key(stream_id)
                 {
                     self.check_auth_for_shuffle_key(client, &shuffle_key)?;
-                    self.worker_source
-                        .record_app_active_connection(&channel_id, &shuffle_key);
+                    self.record_app_active_connection(client, &shuffle_key);
                     self.credit_stream_manager
                         .notify_stream_end_by_client(stream_id);
                 }
@@ -2004,9 +2003,7 @@ impl FetchHandlerInner {
     ) -> CelebornResult<()> {
         if let Some(shuffle_key) = self.credit_stream_manager.get_stream_shuffle_key(stream_id) {
             self.check_auth_for_shuffle_key(client, &shuffle_key)?;
-            let channel_id = channel_id_for_client(client);
-            self.worker_source
-                .record_app_active_connection(&channel_id, &shuffle_key);
+            self.record_app_active_connection(client, &shuffle_key);
             self.credit_stream_manager.add_credit(credit, stream_id);
             if request_id != -1 {
                 if let Some(cb) = callback {
@@ -2038,9 +2035,7 @@ impl FetchHandlerInner {
         );
         if let Some(shuffle_key) = self.credit_stream_manager.get_stream_shuffle_key(stream_id) {
             self.check_auth_for_shuffle_key(client, &shuffle_key)?;
-            let channel_id = channel_id_for_client(client);
-            self.worker_source
-                .record_app_active_connection(&channel_id, &shuffle_key);
+            self.record_app_active_connection(client, &shuffle_key);
             self.credit_stream_manager.notify_required_segment(
                 required_segment_id,
                 stream_id,
@@ -2094,13 +2089,13 @@ impl FetchHandlerInner {
         self: &Arc<Self>,
         client: &TransportClient,
         stream_chunk_slice: StreamChunkSlice,
-        req_desc: String,
     ) {
-        let remote_addr = remote_address_for_client(client);
+        let remote_sock = client.socket_address();
         debug!(
-            remote = %remote_addr,
+            remote = ?remote_sock,
             slice = %stream_chunk_slice,
-            "Received req from {remote_addr} to fetch block {stream_chunk_slice}"
+            "Received req from {:?} to fetch block {stream_chunk_slice}",
+            remote_sock
         );
 
         let Some(stream_state) = self
@@ -2127,7 +2122,7 @@ impl FetchHandlerInner {
         if let Err(auth_err) = self.check_auth_for_shuffle_key(client, stream_state.shuffle_key()) {
             let message = auth_err.to_string();
             warn!(
-                remote = %remote_addr,
+                remote = %remote_address_for_client(client),
                 slice = %stream_chunk_slice,
                 error = %message,
                 "Unauthorized ChunkFetchRequest rejected"
@@ -2159,13 +2154,13 @@ impl FetchHandlerInner {
             return;
         }
 
-        let channel_id = channel_id_for_client(client);
-        self.worker_source
-            .record_app_active_connection(&channel_id, stream_state.shuffle_key());
+        self.record_app_active_connection(client, stream_state.shuffle_key());
 
-        let timer = TimerGuard::start(Arc::clone(&self.worker_source), time_metric, req_desc);
+        let timer = TimerGuard::start(Arc::clone(&self.worker_source), time_metric);
         let fetch_time_metric = stream_state.fetch_time_metric().cloned();
-        let fetch_begin = Instant::now();
+        let fetch_begin = fetch_time_metric
+            .as_ref()
+            .map(|_| timer.start_time_or_now());
         let conn_id = connection_id_for_client(client);
 
         let is_remote = matches!(
@@ -2180,9 +2175,8 @@ impl FetchHandlerInner {
                 rt.spawn(async move {
                     let guard = this
                         .chunk_stream_manager
-                        .start_chunk_transfer_on_connection(stream_chunk_slice.stream_id, conn_id);
-                    let fetch_result = this
-                        .chunk_stream_manager
+                        .start_chunk_transfer_for_state(&stream_state, conn_id);
+                    let fetch_result = stream_state
                         .get_chunk_slice_async(&stream_chunk_slice)
                         .await;
                     match fetch_result {
@@ -2197,25 +2191,29 @@ impl FetchHandlerInner {
                                         match send_res {
                                             Ok(()) => {
                                                 debug!(
-                                                    remote = %remote_addr,
+                                                    remote = ?remote_sock,
                                                     slice = %stream_chunk_slice,
-                                                    "Sending ChunkFetchSuccess to {remote_addr} succeeded, chunk {stream_chunk_slice}"
+                                                    "Sending ChunkFetchSuccess to {:?} succeeded, chunk {stream_chunk_slice}",
+                                                    remote_sock
                                                 );
                                                 worker_source.inc_counter(success_counter, 1);
                                             }
                                             Err(err) => {
                                                 warn!(
-                                                    remote = %remote_addr,
+                                                    remote = ?remote_sock,
                                                     slice = %stream_chunk_slice,
                                                     error = %err,
-                                                    "Sending ChunkFetchSuccess to {remote_addr} failed, chunk {stream_chunk_slice}"
+                                                    "Sending ChunkFetchSuccess to {:?} failed, chunk {stream_chunk_slice}",
+                                                    remote_sock
                                                 );
                                                 worker_source.inc_counter(fail_counter, 1);
                                             }
                                         }
                                         drop(guard);
-                                        if let Some(metric) = fetch_time_metric {
-                                            metric.update(fetch_begin.elapsed().as_nanos() as i64);
+                                        if let (Some(metric), Some(begin)) =
+                                            (fetch_time_metric, fetch_begin)
+                                        {
+                                            metric.update(begin.elapsed().as_nanos() as i64);
                                         }
                                         timer.stop();
                                     },
@@ -2225,10 +2223,11 @@ impl FetchHandlerInner {
                         Err(err) => {
                             drop(guard);
                             error!(
-                                remote = %remote_addr,
+                                remote = ?remote_sock,
                                 slice = %stream_chunk_slice,
                                 error = %err,
-                                "Error opening block {stream_chunk_slice} for request from {remote_addr}"
+                                "Error opening block {stream_chunk_slice} for request from {:?}",
+                                remote_sock
                             );
                             this.worker_source.inc_counter(fail_counter, 1);
                             let _ = client.send_message(Message::Response(
@@ -2247,14 +2246,11 @@ impl FetchHandlerInner {
 
         // Synchronous fast path for local disk and in-memory chunk buffers: enqueue outbound
         // transfer and tie in-flight guard, metrics, and timer stop to actual write/flush completion.
-        match self
-            .chunk_stream_manager
-            .get_chunk_slice(&stream_chunk_slice)
-        {
+        match stream_state.get_chunk_slice(&stream_chunk_slice) {
             Ok(buf) => {
                 let guard = self
                     .chunk_stream_manager
-                    .start_chunk_transfer_on_connection(stream_chunk_slice.stream_id, conn_id);
+                    .start_chunk_transfer_for_state(&stream_state, conn_id);
                 let worker_source = Arc::clone(&self.worker_source);
                 let _ = client.send_message_with_callback(
                     Message::Response(ResponseMessage::ChunkFetchSuccess(
@@ -2264,25 +2260,27 @@ impl FetchHandlerInner {
                         match send_res {
                             Ok(()) => {
                                 debug!(
-                                    remote = %remote_addr,
+                                    remote = ?remote_sock,
                                     slice = %stream_chunk_slice,
-                                    "Sending ChunkFetchSuccess to {remote_addr} succeeded, chunk {stream_chunk_slice}"
+                                    "Sending ChunkFetchSuccess to {:?} succeeded, chunk {stream_chunk_slice}",
+                                    remote_sock
                                 );
                                 worker_source.inc_counter(success_counter, 1);
                             }
                             Err(err) => {
                                 warn!(
-                                    remote = %remote_addr,
+                                    remote = ?remote_sock,
                                     slice = %stream_chunk_slice,
                                     error = %err,
-                                    "Sending ChunkFetchSuccess to {remote_addr} failed, chunk {stream_chunk_slice}"
+                                    "Sending ChunkFetchSuccess to {:?} failed, chunk {stream_chunk_slice}",
+                                    remote_sock
                                 );
                                 worker_source.inc_counter(fail_counter, 1);
                             }
                         }
                         drop(guard);
-                        if let Some(metric) = fetch_time_metric {
-                            metric.update(fetch_begin.elapsed().as_nanos() as i64);
+                        if let (Some(metric), Some(begin)) = (fetch_time_metric, fetch_begin) {
+                            metric.update(begin.elapsed().as_nanos() as i64);
                         }
                         timer.stop();
                     },
@@ -2290,10 +2288,11 @@ impl FetchHandlerInner {
             }
             Err(err) => {
                 error!(
-                    remote = %remote_addr,
+                    remote = ?remote_sock,
                     slice = %stream_chunk_slice,
                     error = %err,
-                    "Error opening block {stream_chunk_slice} for request from {remote_addr}"
+                    "Error opening block {stream_chunk_slice} for request from {:?}",
+                    remote_sock
                 );
                 self.worker_source.inc_counter(fail_counter, 1);
                 let _ = client.send_message(Message::Response(ResponseMessage::ChunkFetchFailure(
@@ -2323,8 +2322,8 @@ impl BaseMessageHandler for FetchHandler {
                 self.handle_read_add_credit(client, r.credit(), r.stream_id(), -1, None)
             }
             RequestMessage::ChunkFetchRequest(r) => {
-                let req_desc = r.to_string();
-                self.handle_chunk_fetch_request(client, r.stream_chunk_slice, req_desc);
+                self.inner
+                    .handle_chunk_fetch_request(client, r.stream_chunk_slice);
                 Ok(())
             }
             unknown => Err(CelebornError::runtime(format!(

@@ -12,7 +12,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::common::conf::CelebornConf;
 use crate::common::utils::Utils;
@@ -445,6 +445,25 @@ impl WorkerSource {
         &self.app_active_connections
     }
 
+    /// Returns whether per-application connection tracking metrics are enabled.
+    #[inline]
+    pub fn is_metrics_app_level_enabled(&self) -> bool {
+        self.inner.is_metrics_enabled() && self.metrics_app_level_enabled
+    }
+
+    /// Returns whether an unlabeled timer sample should be recorded for the current request.
+    #[inline]
+    pub fn should_sample_timer(&self) -> bool {
+        self.inner.should_sample_timer()
+    }
+
+    /// Records a pre-measured duration directly onto an unlabeled timer without allocating a
+    /// string timer key or touching the active-timer map.
+    #[inline]
+    pub fn record_timer_duration(&self, metrics_name: &str, elapsed: Duration) {
+        self.inner.record_timer_duration(metrics_name, elapsed);
+    }
+
     /// Returns the current value of an unlabeled counter (or `0` if not registered),
     /// matching `WorkerSource.getCounterCount`.
     pub fn get_counter_count(&self, metrics_name: &str) -> i64 {
@@ -486,7 +505,7 @@ impl WorkerSource {
     /// registering and incrementing the per-application `ActiveConnectionCount` counter at most
     /// once per `(channel_id, applicationId)` pair, matching `WorkerSource.recordAppActiveConnection`.
     pub fn record_app_active_connection(&self, channel_id: &str, shuffle_key: &str) {
-        if !self.metrics_app_level_enabled {
+        if !self.is_metrics_app_level_enabled() {
             return;
         }
         let application_id = match Utils::split_shuffle_key(shuffle_key) {

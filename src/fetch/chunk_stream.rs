@@ -1061,6 +1061,42 @@ impl StreamState {
         (self.in_flight.load(Ordering::Acquire) & IN_FLIGHT_REMOVED_BIT) != 0
     }
 
+    /// Synchronously fetches the chunk slice described by `slice` directly from this stream state.
+    #[inline]
+    pub fn get_chunk_slice(
+        &self,
+        slice: &StreamChunkSlice,
+    ) -> Result<ManagedBuffer, ChunkStreamError> {
+        let buffers = self
+            .buffers
+            .as_ref()
+            .ok_or(ChunkStreamError::StreamHasNoBuffers {
+                stream_id: slice.stream_id,
+                chunk_index: slice.chunk_index,
+            })?;
+        ChunkStreamManager::validate_chunk_index(buffers, slice.chunk_index)?;
+        buffers.chunk(slice.chunk_index, slice.offset, slice.len)
+    }
+
+    /// Asynchronously fetches the chunk slice described by `slice` directly from this stream state.
+    #[inline]
+    pub async fn get_chunk_slice_async(
+        &self,
+        slice: &StreamChunkSlice,
+    ) -> Result<ManagedBuffer, ChunkStreamError> {
+        let buffers = self
+            .buffers
+            .as_ref()
+            .ok_or(ChunkStreamError::StreamHasNoBuffers {
+                stream_id: slice.stream_id,
+                chunk_index: slice.chunk_index,
+            })?;
+        ChunkStreamManager::validate_chunk_index(buffers, slice.chunk_index)?;
+        buffers
+            .chunk_async(slice.chunk_index, slice.offset, slice.len)
+            .await
+    }
+
     /// Builds a legacy [`StreamHandle`] wire frame descriptor for this stream.
     #[inline]
     pub fn to_stream_handle(&self) -> StreamHandle {
@@ -1732,6 +1768,32 @@ impl ChunkStreamManager {
         }
     }
 
+    /// Starts a connection-attributed chunk transfer using an already-resolved [`StreamState`],
+    /// avoiding a redundant stream table lookup on the chunk fetch hot path.
+    pub fn start_chunk_transfer_for_state(
+        self: &Arc<Self>,
+        state: &StreamState,
+        connection_id: ConnectionId,
+    ) -> Option<InFlightChunkGuard> {
+        if self.try_increment_in_flight_for_state(state) {
+            let stream_id = state.stream_id();
+            *self
+                .connection_in_flight
+                .entry(connection_id)
+                .or_default()
+                .entry(stream_id)
+                .or_insert(0) += 1;
+            Some(InFlightChunkGuard {
+                manager: Arc::clone(self),
+                stream_id,
+                connection_id: Some(connection_id),
+                finished: false,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Returns the total number of chunks currently being transferred across all active streams
     /// in O(1) time.
     ///
@@ -1764,10 +1826,8 @@ impl ChunkStreamManager {
         }
     }
 
-    fn try_increment_in_flight(&self, stream_id: i64) -> bool {
-        let Some(state) = self.streams.get(&stream_id).map(|e| Arc::clone(e.value())) else {
-            return false;
-        };
+    #[inline]
+    fn try_increment_in_flight_for_state(&self, state: &StreamState) -> bool {
         // Pre-increment global counter before CAS on per-stream state so a concurrent `retire`
         // can never drive the global counter transiently negative.
         self.total_chunks_being_transferred
@@ -1779,6 +1839,13 @@ impl ChunkStreamManager {
                 .fetch_sub(1, Ordering::AcqRel);
             false
         }
+    }
+
+    fn try_increment_in_flight(&self, stream_id: i64) -> bool {
+        let Some(state) = self.streams.get(&stream_id).map(|e| Arc::clone(e.value())) else {
+            return false;
+        };
+        self.try_increment_in_flight_for_state(&state)
     }
 
     fn try_decrement_in_flight(&self, stream_id: i64, delta: u64) -> u64 {
