@@ -1451,6 +1451,63 @@ impl TransportContext {
             )
         };
 
+        self.finish_pipeline_handler(client, resolved_msg_handler)
+    }
+
+    fn initialize_tcp_pipeline_internal(
+        &self,
+        stream: TcpStream,
+        local_addr: Option<SocketAddr>,
+        remote_addr: Option<SocketAddr>,
+        resolved_msg_handler: Arc<dyn BaseMessageHandler>,
+        is_client: bool,
+        tracker: Option<Arc<ConnectionTracker>>,
+    ) -> CelebornResult<TransportChannelHandler> {
+        if let Some(ref ssl) = self.inner.ssl_factory {
+            if !is_client && !ssl.has_key_managers() {
+                return Err(CelebornError::invalid_config(
+                    "Not a client connection and no keys configured",
+                ));
+            }
+        }
+
+        let metrics_source = if self.inner.collect_fetch_chunk_detail_metrics {
+            self.inner.source.clone()
+        } else {
+            None
+        };
+
+        let inbound_handler: Arc<dyn InboundMessageHandler> = Arc::new(
+            RequestHandlerInboundAdapter::new(Arc::clone(&resolved_msg_handler), tracker),
+        );
+
+        let options = ConnectionOptions {
+            is_tls: self.ssl_encryption_enabled(),
+            close_idle_connections: self.inner.close_idle_connections,
+            enable_heartbeat: self.inner.enable_heartbeat,
+            outbound_queue_capacity: self.inner.outbound_queue_capacity,
+            max_outstanding_requests: self.inner.max_outstanding_requests,
+            metrics_source,
+            inbound_handler: Some(inbound_handler),
+        };
+
+        let client = TransportClient::from_tcp_stream(
+            stream,
+            self.inner.channels_limiter.as_ref(),
+            self.inner.conf.clone(),
+            local_addr,
+            remote_addr,
+            options,
+        );
+
+        self.finish_pipeline_handler(client, resolved_msg_handler)
+    }
+
+    fn finish_pipeline_handler(
+        &self,
+        client: TransportClient,
+        resolved_msg_handler: Arc<dyn BaseMessageHandler>,
+    ) -> CelebornResult<TransportChannelHandler> {
         let response_handler = Arc::clone(client.handler());
         let request_handler = Arc::new(TransportRequestHandler::new(
             client.clone(),
@@ -1984,14 +2041,37 @@ async fn handle_accepted_connection(
             }
         }
     } else {
-        match shared.context.initialize_pipeline_internal(
+        #[cfg(not(test))]
+        let init_res = shared.context.initialize_tcp_pipeline_internal(
             stream,
             Some(local_addr),
             Some(remote_addr),
             resolved_handler,
             false,
             Some(Arc::clone(&tracker)),
-        ) {
+        );
+        #[cfg(test)]
+        let init_res = match stream {
+            crate::transport::test_net::TestStream::Tcp(tcp) => {
+                shared.context.initialize_tcp_pipeline_internal(
+                    tcp,
+                    Some(local_addr),
+                    Some(remote_addr),
+                    resolved_handler,
+                    false,
+                    Some(Arc::clone(&tracker)),
+                )
+            }
+            other => shared.context.initialize_pipeline_internal(
+                other,
+                Some(local_addr),
+                Some(remote_addr),
+                resolved_handler,
+                false,
+                Some(Arc::clone(&tracker)),
+            ),
+        };
+        match init_res {
             Ok(handler) => handler,
             Err(err) => {
                 error!(

@@ -14,7 +14,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,9 +40,9 @@ use tracing::{debug, error, info, trace, warn};
 use crate::transport::buffers::ManagedBuffer;
 use crate::transport::channels_limiter::ChannelsLimiter;
 use crate::transport::protocol::{
-    Heartbeat, Message, MessageEncoder, OneWayMessage, PushData, PushMergedData, RequestMessage,
-    ResponseMessage, RpcFailure, RpcRequest, RpcResponse, SslMessageEncoder, StreamChunkSlice,
-    TransportFrameDecoder,
+    FileSendWriter, GenericTransportWriter, Heartbeat, Message, MessageEncoder, OneWayMessage,
+    PushData, PushMergedData, RequestMessage, ResponseMessage, RpcFailure, RpcRequest, RpcResponse,
+    SslMessageEncoder, StreamChunkSlice, TransportFrameDecoder,
 };
 use crate::transport::sasl::{
     BaseMessageHandler, BlockingSaslRpcTransport, RpcResponseCallback as SaslRpcResponseCallback,
@@ -69,10 +69,15 @@ pub const DEFAULT_MAX_POOLED_PEERS: usize = 4096;
 pub const MAX_CONNECTIONS_PER_PEER: usize = 1024;
 
 /// Maximum number of immediately available frames coalesced before flushing the socket.
-const MAX_WRITE_BATCH_SIZE: usize = 16;
+const MAX_WRITE_BATCH_SIZE: usize = 32;
 
-/// Initial read buffer capacity per connection (64 KiB).
-const INITIAL_READ_BUF_CAPACITY: usize = 64 * 1024;
+/// Initial read buffer capacity per connection (256 KiB) so multiple 64 KiB `PushData` frames
+/// can be read in a single `read(2)` syscall without splitting across reallocations.
+const INITIAL_READ_BUF_CAPACITY: usize = 256 * 1024;
+
+/// Minimum spare read buffer capacity maintained before issuing `read_buf` (72 KiB > 64 KiB
+/// payload + frame header), preventing 64 KiB partial-frame reallocations.
+const MIN_READ_BUF_SPARE: usize = 72 * 1024;
 
 /// Global monotonic request ID generator mirroring `TransportClient.counter`.
 static REQUEST_ID_COUNTER: AtomicI64 = AtomicI64::new(0);
@@ -1361,6 +1366,33 @@ impl Default for ConnectionOptions {
 
 type WriteCompletionHook = Box<dyn FnOnce(Result<(), String>) + Send>;
 
+struct OutboundCompletion {
+    cancel_handle: Option<OutboundWriteHandle>,
+    on_complete: Option<WriteCompletionHook>,
+}
+
+impl OutboundCompletion {
+    #[inline]
+    fn complete_ok(self) {
+        if let Some(ref handle) = self.cancel_handle {
+            handle.mark_success();
+        }
+        if let Some(hook) = self.on_complete {
+            hook(Ok(()));
+        }
+    }
+
+    #[inline]
+    fn complete_err(self, err: String) {
+        if let Some(ref handle) = self.cancel_handle {
+            handle.mark_failure(err.clone());
+        }
+        if let Some(hook) = self.on_complete {
+            hook(Err(err));
+        }
+    }
+}
+
 struct OutboundItem {
     message: Message,
     cancel_handle: Option<OutboundWriteHandle>,
@@ -1376,22 +1408,19 @@ impl OutboundItem {
         }
     }
 
-    fn complete_ok(self) {
-        if let Some(ref handle) = self.cancel_handle {
-            handle.mark_success();
-        }
-        if let Some(hook) = self.on_complete {
-            hook(Ok(()));
-        }
+    #[inline]
+    fn into_parts(self) -> (Message, OutboundCompletion) {
+        (
+            self.message,
+            OutboundCompletion {
+                cancel_handle: self.cancel_handle,
+                on_complete: self.on_complete,
+            },
+        )
     }
 
     fn complete_err(self, err: String) {
-        if let Some(ref handle) = self.cancel_handle {
-            handle.mark_failure(err.clone());
-        }
-        if let Some(hook) = self.on_complete {
-            hook(Err(err));
-        }
+        self.into_parts().1.complete_err(err);
     }
 }
 
@@ -1526,6 +1555,64 @@ impl TransportClient {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        let (read_half, write_half) = tokio::io::split(stream);
+        Self::from_split_halves(
+            read_half,
+            GenericTransportWriter(write_half),
+            conf,
+            local_addr,
+            remote_addr,
+            options,
+        )
+    }
+
+    /// Plaintext TCP specialization of [`Self::from_stream`] that uses lock-free
+    /// [`TcpStream::into_split`] (avoiding `tokio::io::split` BiLock contention), wraps only the
+    /// read half with any [`ChannelsLimiter`], and preserves [`tokio::net::tcp::OwnedWriteHalf`]
+    /// for zero-copy `sendfile(2)` transfers and vectored socket writes.
+    pub(crate) fn from_tcp_stream(
+        stream: TcpStream,
+        limiter: Option<&ChannelsLimiter>,
+        conf: TransportConf,
+        local_addr: Option<SocketAddr>,
+        remote_addr: Option<SocketAddr>,
+        options: ConnectionOptions,
+    ) -> Self {
+        let (read_half, write_half) = stream.into_split();
+        if let Some(limiter) = limiter {
+            let limited_read = limiter.wrap_stream(read_half);
+            Self::from_split_halves(
+                limited_read,
+                write_half,
+                conf,
+                local_addr,
+                remote_addr,
+                options,
+            )
+        } else {
+            Self::from_split_halves(
+                read_half,
+                write_half,
+                conf,
+                local_addr,
+                remote_addr,
+                options,
+            )
+        }
+    }
+
+    fn from_split_halves<R, W>(
+        read_half: R,
+        write_half: W,
+        conf: TransportConf,
+        local_addr: Option<SocketAddr>,
+        remote_addr: Option<SocketAddr>,
+        options: ConnectionOptions,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: FileSendWriter + Send + 'static,
+    {
         let queue_cap = options.outbound_queue_capacity.max(1);
         let (outbound_tx, outbound_rx) = mpsc::channel(queue_cap);
         let handler = Arc::new(TransportResponseHandler::with_max_outstanding(
@@ -1560,8 +1647,6 @@ impl TransportClient {
         if let Some(ref inbound) = options.inbound_handler {
             inbound.channel_active(&client);
         }
-
-        let (read_half, write_half) = tokio::io::split(stream);
 
         let mut plain_encoder = MessageEncoder::from_transport_conf(&conf);
         if let Some(source) = options.metrics_source.clone() {
@@ -2217,6 +2302,59 @@ impl TransportClient {
         write_handle
     }
 
+    /// Non-blocking fast-path variant of [`Self::push_data`] that reserves outbound queue space
+    /// before registering the request. Returns `Err(push_data)` without closing the channel if
+    /// the channel is inactive or the outbound queue is momentarily full so callers can fall back
+    /// to [`Self::push_data_async`] with backpressure.
+    pub(crate) fn try_push_data(
+        &self,
+        mut push_data: PushData,
+        push_data_timeout: Duration,
+        callback: Arc<dyn RpcResponseCallback>,
+    ) -> Result<OutboundWriteHandle, PushData> {
+        if !self.is_active() {
+            return Err(push_data);
+        }
+        let Ok(permit) = self.inner().outbound_tx.try_reserve() else {
+            return Err(push_data);
+        };
+
+        let request_id = Self::next_request_id();
+        push_data.request_id = request_id;
+
+        let write_handle = OutboundWriteHandle::new();
+        let mut info = PushRequestInfo::with_timeout(push_data_timeout, callback.clone());
+        info.set_cancel_handle(write_handle.clone());
+
+        if let Err(err) = self.inner().handler.try_add_push_request(request_id, info) {
+            write_handle.mark_failure(err.to_string());
+            callback.on_failure(err);
+            return Ok(write_handle);
+        }
+
+        let inner = Arc::clone(self.inner());
+        let on_complete: WriteCompletionHook = Box::new(move |res| {
+            if let Err(err_msg) = res {
+                let formatted = format!(
+                    "Failed to send request PUSH {} to {}: {}, channel will be closed",
+                    request_id,
+                    inner.remote_addr_display(),
+                    err_msg
+                );
+                warn!("{}", formatted);
+                inner.mark_closed();
+                inner.handler.handle_push_failure(request_id, &formatted);
+            }
+        });
+
+        permit.send(OutboundItem {
+            message: Message::Request(RequestMessage::PushData(push_data)),
+            cancel_handle: Some(write_handle.clone()),
+            on_complete: Some(on_complete),
+        });
+        Ok(write_handle)
+    }
+
     /// Async convenience helper that sends a [`PushData`] frame and awaits the server's reply.
     pub async fn push_data_async(
         &self,
@@ -2325,6 +2463,59 @@ impl TransportClient {
             on_complete: Some(on_complete),
         });
         write_handle
+    }
+
+    /// Non-blocking fast-path variant of [`Self::push_merged_data`] that reserves outbound queue
+    /// space before registering the request. Returns `Err(push_merged_data)` without closing the
+    /// channel if the channel is inactive or momentarily full so callers can fall back to
+    /// [`Self::push_merged_data_async`] with backpressure.
+    pub(crate) fn try_push_merged_data(
+        &self,
+        mut push_merged_data: PushMergedData,
+        push_data_timeout: Duration,
+        callback: Arc<dyn RpcResponseCallback>,
+    ) -> Result<OutboundWriteHandle, Box<PushMergedData>> {
+        if !self.is_active() {
+            return Err(Box::new(push_merged_data));
+        }
+        let Ok(permit) = self.inner().outbound_tx.try_reserve() else {
+            return Err(Box::new(push_merged_data));
+        };
+
+        let request_id = Self::next_request_id();
+        push_merged_data.request_id = request_id;
+
+        let write_handle = OutboundWriteHandle::new();
+        let mut info = PushRequestInfo::with_timeout(push_data_timeout, callback.clone());
+        info.set_cancel_handle(write_handle.clone());
+
+        if let Err(err) = self.inner().handler.try_add_push_request(request_id, info) {
+            write_handle.mark_failure(err.to_string());
+            callback.on_failure(err);
+            return Ok(write_handle);
+        }
+
+        let inner = Arc::clone(self.inner());
+        let on_complete: WriteCompletionHook = Box::new(move |res| {
+            if let Err(err_msg) = res {
+                let formatted = format!(
+                    "Failed to send request PUSH {} to {}: {}, channel will be closed",
+                    request_id,
+                    inner.remote_addr_display(),
+                    err_msg
+                );
+                warn!("{}", formatted);
+                inner.mark_closed();
+                inner.handler.handle_push_failure(request_id, &formatted);
+            }
+        });
+
+        permit.send(OutboundItem {
+            message: Message::Request(RequestMessage::PushMergedData(push_merged_data)),
+            cancel_handle: Some(write_handle.clone()),
+            on_complete: Some(on_complete),
+        });
+        Ok(write_handle)
     }
 
     /// Async convenience helper that sends a [`PushMergedData`] frame and awaits the server's
@@ -2443,6 +2634,128 @@ fn celeborn_error_to_sasl_error(err: CelebornError) -> SaslError {
 // Connection Reader & Writer Background Loops
 // ---------------------------------------------------------------------------
 
+enum PendingVectoredSlice {
+    Header(std::ops::Range<usize>),
+    Body(usize),
+}
+
+async fn write_all_vectored_slices<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    slices: &[&[u8]],
+) -> io::Result<()> {
+    const MAX_IOV: usize = 64;
+    let mut idx = 0usize;
+    let mut partial_off = 0usize;
+    let mut iov: [io::IoSlice<'_>; MAX_IOV] = [io::IoSlice::new(&[]); MAX_IOV];
+
+    while idx < slices.len() {
+        if partial_off >= slices[idx].len() {
+            idx += 1;
+            partial_off = 0;
+            continue;
+        }
+
+        let mut count = 0usize;
+        let mut scan = idx;
+        while scan < slices.len() && count < MAX_IOV {
+            let s = if scan == idx {
+                &slices[scan][partial_off..]
+            } else {
+                slices[scan]
+            };
+            if !s.is_empty() {
+                iov[count] = io::IoSlice::new(s);
+                count += 1;
+            }
+            scan += 1;
+        }
+        if count == 0 {
+            break;
+        }
+
+        let mut written = if count == 1 {
+            writer.write(iov[0].as_ref()).await?
+        } else {
+            writer.write_vectored(&iov[..count]).await?
+        };
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole vectored batch",
+            ));
+        }
+
+        while written > 0 && idx < slices.len() {
+            let avail = slices[idx].len() - partial_off;
+            if written < avail {
+                partial_off += written;
+                written = 0;
+            } else {
+                written -= avail;
+                idx += 1;
+                partial_off = 0;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn flush_vectored_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    header_buf: &mut BytesMut,
+    pending_bodies: &mut Vec<ManagedBuffer>,
+    pending_slices: &mut Vec<PendingVectoredSlice>,
+) -> io::Result<()> {
+    if pending_slices.is_empty() {
+        return Ok(());
+    }
+
+    let mut slice_refs: Vec<&[u8]> = Vec::with_capacity(pending_slices.len());
+    for entry in pending_slices.iter() {
+        match entry {
+            PendingVectoredSlice::Header(range) => {
+                let slice = &header_buf[range.clone()];
+                if !slice.is_empty() {
+                    slice_refs.push(slice);
+                }
+            }
+            PendingVectoredSlice::Body(body_idx) => match &pending_bodies[*body_idx] {
+                ManagedBuffer::Netty(b) => {
+                    if !b.is_empty() {
+                        slice_refs.push(b.as_slice());
+                    }
+                }
+                ManagedBuffer::Nio(b) => {
+                    if !b.is_empty() {
+                        slice_refs.push(b.as_slice());
+                    }
+                }
+                ManagedBuffer::Composite(c) => {
+                    for comp in c.components() {
+                        if !comp.is_empty() {
+                            slice_refs.push(comp);
+                        }
+                    }
+                }
+                ManagedBuffer::FileSegment(_) => {
+                    debug_assert!(
+                        false,
+                        "file segments must be streamed outside vectored batch"
+                    );
+                }
+            },
+        }
+    }
+
+    let res = write_all_vectored_slices(writer, &slice_refs).await;
+    drop(slice_refs);
+    pending_slices.clear();
+    pending_bodies.clear();
+    header_buf.clear();
+    res
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_writer_loop<W>(
     mut writer: W,
@@ -2454,7 +2767,7 @@ async fn run_writer_loop<W>(
     heartbeat_interval: Duration,
     inner: Arc<ClientInner>,
 ) where
-    W: AsyncWrite + Unpin,
+    W: FileSendWriter,
 {
     let mut heartbeat_ticker = if enable_heartbeat && !heartbeat_interval.is_zero() {
         let mut ticker = tokio::time::interval(heartbeat_interval);
@@ -2465,6 +2778,12 @@ async fn run_writer_loop<W>(
     };
 
     let mut batch: Vec<OutboundItem> = Vec::with_capacity(MAX_WRITE_BATCH_SIZE);
+    let mut written_items: Vec<(OutboundCompletion, Option<String>)> =
+        Vec::with_capacity(MAX_WRITE_BATCH_SIZE);
+    let mut header_buf = BytesMut::with_capacity(MAX_WRITE_BATCH_SIZE * 64);
+    let mut pending_bodies: Vec<ManagedBuffer> = Vec::with_capacity(MAX_WRITE_BATCH_SIZE);
+    let mut pending_slices: Vec<PendingVectoredSlice> =
+        Vec::with_capacity(MAX_WRITE_BATCH_SIZE * 2);
 
     loop {
         let close_fut = inner.close_notify.notified();
@@ -2534,49 +2853,145 @@ async fn run_writer_loop<W>(
                     }
                 }
 
-                let mut written_items: Vec<(OutboundItem, Option<String>)> =
-                    Vec::with_capacity(batch.len());
+                written_items.clear();
+                header_buf.clear();
+                pending_bodies.clear();
+                pending_slices.clear();
                 let mut write_error: Option<String> = None;
 
                 let mut drain = batch.drain(..);
-                while let Some(item) = drain.next() {
-                    if item
-                        .cancel_handle
-                        .as_ref()
-                        .is_some_and(OutboundWriteHandle::is_cancelled)
-                    {
-                        trace!("Skipping cancelled outbound frame");
-                        continue;
-                    }
-                    let msg = item.message.clone();
-                    let write_res = if is_tls {
-                        ssl_encoder
-                            .write_message_with_body_status(msg, &mut writer)
-                            .await
-                    } else {
-                        plain_encoder
-                            .write_message_with_body_status(msg, &mut writer)
-                            .await
-                    };
-                    match write_res {
-                        Ok((_, body_error)) => {
-                            written_items.push((item, body_error));
+                if is_tls {
+                    while let Some(item) = drain.next() {
+                        if item
+                            .cancel_handle
+                            .as_ref()
+                            .is_some_and(OutboundWriteHandle::is_cancelled)
+                        {
+                            trace!("Skipping cancelled outbound frame");
+                            continue;
                         }
-                        Err(err) => {
-                            let err_str = err.to_string();
-                            item.complete_err(err_str.clone());
-                            for remaining in drain {
-                                remaining.complete_err(err_str.clone());
+                        let (msg, completion) = item.into_parts();
+                        match ssl_encoder
+                            .write_message_with_body_status(msg, &mut writer)
+                            .await
+                        {
+                            Ok((_, body_error)) => {
+                                written_items.push((completion, body_error));
                             }
-                            write_error = Some(err_str);
-                            break;
+                            Err(err) => {
+                                let err_str = err.to_string();
+                                completion.complete_err(err_str.clone());
+                                for remaining in drain {
+                                    remaining.complete_err(err_str.clone());
+                                }
+                                write_error = Some(err_str);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    while let Some(item) = drain.next() {
+                        if item
+                            .cancel_handle
+                            .as_ref()
+                            .is_some_and(OutboundWriteHandle::is_cancelled)
+                        {
+                            trace!("Skipping cancelled outbound frame");
+                            continue;
+                        }
+                        let (msg, completion) = item.into_parts();
+                        if msg.body().is_some_and(ManagedBuffer::is_file_segment) {
+                            if let Err(err) = flush_vectored_batch(
+                                &mut writer,
+                                &mut header_buf,
+                                &mut pending_bodies,
+                                &mut pending_slices,
+                            )
+                            .await
+                            {
+                                let err_str = err.to_string();
+                                completion.complete_err(err_str.clone());
+                                for remaining in drain {
+                                    remaining.complete_err(err_str.clone());
+                                }
+                                write_error = Some(err_str);
+                                break;
+                            }
+                            match plain_encoder
+                                .write_message_to_transport(msg, &mut writer)
+                                .await
+                            {
+                                Ok((_, body_error)) => {
+                                    written_items.push((completion, body_error));
+                                }
+                                Err(err) => {
+                                    let err_str = err.to_string();
+                                    completion.complete_err(err_str.clone());
+                                    for remaining in drain {
+                                        remaining.complete_err(err_str.clone());
+                                    }
+                                    write_error = Some(err_str);
+                                    break;
+                                }
+                            }
+                        } else {
+                            let body_size = msg.body().map_or(0, ManagedBuffer::size);
+                            match plain_encoder.encode_wire_header_into(
+                                &msg,
+                                body_size,
+                                &mut header_buf,
+                            ) {
+                                Ok(hdr_range) => {
+                                    if let Some(PendingVectoredSlice::Header(prev)) =
+                                        pending_slices.last_mut()
+                                    {
+                                        if prev.end == hdr_range.start {
+                                            prev.end = hdr_range.end;
+                                        } else {
+                                            pending_slices
+                                                .push(PendingVectoredSlice::Header(hdr_range));
+                                        }
+                                    } else {
+                                        pending_slices
+                                            .push(PendingVectoredSlice::Header(hdr_range));
+                                    }
+                                    if let Some(body) = msg.into_body().filter(|b| !b.is_empty()) {
+                                        let body_idx = pending_bodies.len();
+                                        pending_bodies.push(body);
+                                        pending_slices.push(PendingVectoredSlice::Body(body_idx));
+                                    }
+                                    written_items.push((completion, None));
+                                }
+                                Err(err) => {
+                                    let err_str = err.to_string();
+                                    completion.complete_err(err_str.clone());
+                                    for remaining in drain {
+                                        remaining.complete_err(err_str.clone());
+                                    }
+                                    write_error = Some(err_str);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if write_error.is_none() && !pending_slices.is_empty() {
+                        if let Err(err) = flush_vectored_batch(
+                            &mut writer,
+                            &mut header_buf,
+                            &mut pending_bodies,
+                            &mut pending_slices,
+                        )
+                        .await
+                        {
+                            write_error = Some(err.to_string());
                         }
                     }
                 }
 
                 if let Some(err_str) = write_error {
-                    for (item, _) in written_items {
-                        item.complete_err(err_str.clone());
+                    for (completion, _) in written_items.drain(..) {
+                        completion.complete_err(err_str.clone());
                     }
                     inner.mark_closed();
                     break;
@@ -2585,18 +3000,18 @@ async fn run_writer_loop<W>(
                 if !written_items.is_empty() {
                     if let Err(err) = writer.flush().await {
                         let err_str = err.to_string();
-                        for (item, _) in written_items {
-                            item.complete_err(err_str.clone());
+                        for (completion, _) in written_items.drain(..) {
+                            completion.complete_err(err_str.clone());
                         }
                         inner.mark_closed();
                         break;
                     }
                     inner.touch_activity();
-                    for (item, body_error) in written_items {
+                    for (completion, body_error) in written_items.drain(..) {
                         if let Some(err_str) = body_error {
-                            item.complete_err(err_str);
+                            completion.complete_err(err_str);
                         } else {
-                            item.complete_ok();
+                            completion.complete_ok();
                         }
                     }
                 }
@@ -2640,6 +3055,14 @@ async fn run_reader_loop<R>(
 {
     let mut read_buf = BytesMut::with_capacity(INITIAL_READ_BUF_CAPACITY);
     let mut had_exception = false;
+
+    let has_idle_timeout = !connection_timeout.is_zero();
+    let idle_sleep = tokio::time::sleep(if has_idle_timeout {
+        connection_timeout
+    } else {
+        Duration::from_secs(3600)
+    });
+    tokio::pin!(idle_sleep);
 
     'outer: loop {
         // Decode all complete frames currently buffered.
@@ -2712,20 +3135,15 @@ async fn run_reader_loop<R>(
             break;
         }
 
-        // Compute next idle deadline if connection_timeout > 0.
-        let idle_sleep = if !connection_timeout.is_zero() {
-            let now_ns = inner.now_ns();
-            let ref_ns = if enable_heartbeat {
-                inner.last_read_ns.load(Ordering::Acquire)
-            } else {
-                inner.last_activity_ns.load(Ordering::Acquire)
-            };
-            let elapsed = Duration::from_nanos(now_ns.saturating_sub(ref_ns));
-            let remaining = connection_timeout.saturating_sub(elapsed);
-            Some(tokio::time::sleep(remaining.max(Duration::from_millis(1))))
-        } else {
-            None
-        };
+        let spare = read_buf.capacity() - read_buf.len();
+        if let Some(pending) = decoder.pending_header() {
+            let needed = pending.frame_size().saturating_sub(read_buf.len());
+            if spare < needed {
+                read_buf.reserve(needed.max(MIN_READ_BUF_SPARE));
+            }
+        } else if spare < MIN_READ_BUF_SPARE {
+            read_buf.reserve(INITIAL_READ_BUF_CAPACITY);
+        }
 
         let close_fut = inner.close_notify.notified();
         tokio::pin!(close_fut);
@@ -2735,22 +3153,26 @@ async fn run_reader_loop<R>(
             _ = &mut close_fut => {
                 break 'outer;
             }
-            _ = async {
-                if let Some(sleep) = idle_sleep {
-                    sleep.await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
+            _ = &mut idle_sleep, if has_idle_timeout => {
+                let now_ns = inner.now_ns();
                 let ref_ns = if enable_heartbeat {
                     inner.last_read_ns.load(Ordering::Acquire)
                 } else {
                     inner.last_activity_ns.load(Ordering::Acquire)
                 };
-                let idle_elapsed = Duration::from_nanos(inner.now_ns().saturating_sub(ref_ns));
+                let idle_elapsed = Duration::from_nanos(now_ns.saturating_sub(ref_ns));
+                if idle_elapsed < connection_timeout {
+                    let remaining = connection_timeout
+                        .saturating_sub(idle_elapsed)
+                        .max(Duration::from_millis(1));
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + remaining);
+                    continue;
+                }
                 let is_actually_overdue =
                     inner.handler.elapsed_since_last_request() > connection_timeout;
-                if idle_elapsed >= connection_timeout && is_actually_overdue {
+                if is_actually_overdue {
                     if inner.handler.has_outstanding_requests() {
                         error!(
                             remote = %inner.remote_addr_display(),
@@ -2770,6 +3192,9 @@ async fn run_reader_loop<R>(
                     // Reset baseline to avoid busy-spinning when close_idle_connections is false.
                     inner.touch_read();
                 }
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + connection_timeout.max(Duration::from_millis(1)));
             }
             read_res = reader.read_buf(&mut read_buf) => {
                 match read_res {
@@ -2825,12 +3250,6 @@ async fn run_reader_loop<R>(
 // ---------------------------------------------------------------------------
 // TransportClientFactory & Builder
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PeerKey {
-    host: String,
-    port: u16,
-}
 
 struct ClientSlot {
     client: RwLock<Option<TransportClient>>,
@@ -3013,6 +3432,7 @@ impl TransportClientFactoryBuilder {
                 conf: self.conf,
                 client_bootstraps: self.client_bootstraps,
                 connection_pool: DashMap::new(),
+                pooled_peer_count: AtomicUsize::new(0),
                 num_connections_per_peer,
                 connect_timeout,
                 connection_timeout,
@@ -3038,10 +3458,13 @@ impl TransportClientFactoryBuilder {
     }
 }
 
+type HostPortPools = RwLock<Vec<(u16, Arc<ClientPool>)>>;
+
 struct FactoryInner {
     conf: TransportConf,
     client_bootstraps: Vec<Arc<dyn TransportClientBootstrap>>,
-    connection_pool: DashMap<PeerKey, Arc<ClientPool>>,
+    connection_pool: DashMap<String, HostPortPools>,
+    pooled_peer_count: AtomicUsize,
     num_connections_per_peer: usize,
     connect_timeout: Duration,
     connection_timeout: Duration,
@@ -3089,7 +3512,10 @@ impl fmt::Debug for TransportClientFactory {
                 "num_connections_per_peer",
                 &self.inner.num_connections_per_peer,
             )
-            .field("pooled_peers", &self.inner.connection_pool.len())
+            .field(
+                "pooled_peers",
+                &self.inner.pooled_peer_count.load(Ordering::Relaxed),
+            )
             .field("ssl_enabled", &self.inner.ssl_factory.is_some())
             .field("bootstraps", &self.inner.client_bootstraps.len())
             .field("closed", &self.is_closed())
@@ -3134,7 +3560,7 @@ impl TransportClientFactory {
     /// Returns the number of distinct peer entries currently in the connection pool.
     #[inline]
     pub fn pooled_peer_count(&self) -> usize {
-        self.inner.connection_pool.len()
+        self.inner.pooled_peer_count.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if [`Self::close`] has been called.
@@ -3146,12 +3572,53 @@ impl TransportClientFactory {
     /// Selects the pool slot index for `partition_id`:
     /// - `partition_id < 0`: random slot in `0..num_connections_per_peer`.
     /// - `partition_id >= 0`: deterministic `(partition_id as usize) % num_connections_per_peer`.
+    #[inline]
     pub fn select_slot_index(&self, partition_id: i32) -> usize {
+        if self.inner.num_connections_per_peer == 1 {
+            return 0;
+        }
         if partition_id < 0 {
             rand::rng().random_range(0..self.inner.num_connections_per_peer)
         } else {
             (partition_id as usize) % self.inner.num_connections_per_peer
         }
+    }
+
+    /// Zero-allocation, non-blocking fast-path lookup returning an active pooled
+    /// [`TransportClient`] for `(remote_host, remote_port, partition_id)` if one is already
+    /// connected and cached.
+    pub fn get_cached_client(
+        &self,
+        remote_host: &str,
+        remote_port: u16,
+        partition_id: i32,
+    ) -> Option<TransportClient> {
+        if self.is_closed() {
+            return None;
+        }
+        let pool = self.find_peer_pool(remote_host, remote_port)?;
+        let client_index = self.select_slot_index(partition_id);
+        let slot = &pool.slots[client_index];
+        let cached = slot.client.read().clone()?;
+        if cached.is_active() {
+            cached.handler().update_time_of_last_request();
+            if cached.is_active() {
+                return Some(cached);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_peer_pool(&self, remote_host: &str, remote_port: u16) -> Option<Arc<ClientPool>> {
+        let host_entry = self.inner.connection_pool.get(remote_host)?;
+        let ports = host_entry.value().read();
+        for (port, pool) in ports.iter() {
+            if *port == remote_port {
+                return Some(Arc::clone(pool));
+            }
+        }
+        None
     }
 
     /// Gets or creates a pooled [`TransportClient`] to `(remote_host, remote_port)` using random
@@ -3242,11 +3709,7 @@ impl TransportClientFactory {
             ));
         }
 
-        let peer_key = PeerKey {
-            host: remote_host.to_string(),
-            port: remote_port,
-        };
-        let pool = self.get_or_create_peer_pool(peer_key)?;
+        let pool = self.get_or_create_peer_pool(remote_host, remote_port)?;
         let client_index = self.select_slot_index(partition_id);
         let slot = &pool.slots[client_index];
 
@@ -3319,29 +3782,39 @@ impl TransportClientFactory {
         Ok(new_client)
     }
 
-    fn get_or_create_peer_pool(&self, peer_key: PeerKey) -> CelebornResult<Arc<ClientPool>> {
-        if let Some(existing) = self.inner.connection_pool.get(&peer_key) {
-            return Ok(Arc::clone(existing.value()));
+    fn get_or_create_peer_pool(
+        &self,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> CelebornResult<Arc<ClientPool>> {
+        if let Some(existing) = self.find_peer_pool(remote_host, remote_port) {
+            return Ok(existing);
         }
 
         // Enforce peer pool bound by evicting idle/empty peers first.
-        if self.inner.connection_pool.len() >= self.inner.max_pooled_peers {
-            let inactive_keys: Vec<PeerKey> = self
-                .inner
-                .connection_pool
-                .iter()
-                .filter_map(|entry| {
-                    if !entry.value().has_active_client() {
-                        Some(entry.key().clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for key in inactive_keys {
-                let _ = self.inner.connection_pool.remove(&key);
+        if self.inner.pooled_peer_count.load(Ordering::Acquire) >= self.inner.max_pooled_peers {
+            let mut empty_hosts: Vec<String> = Vec::new();
+            let mut evicted = 0usize;
+            for entry in self.inner.connection_pool.iter() {
+                let mut ports = entry.value().write();
+                let before = ports.len();
+                ports.retain(|(_, pool)| pool.has_active_client());
+                evicted += before - ports.len();
+                if ports.is_empty() {
+                    empty_hosts.push(entry.key().clone());
+                }
             }
-            if self.inner.connection_pool.len() >= self.inner.max_pooled_peers {
+            if evicted > 0 {
+                self.inner
+                    .pooled_peer_count
+                    .fetch_sub(evicted, Ordering::AcqRel);
+            }
+            for host in empty_hosts {
+                self.inner
+                    .connection_pool
+                    .remove_if(&host, |_, ports| ports.read().is_empty());
+            }
+            if self.inner.pooled_peer_count.load(Ordering::Acquire) >= self.inner.max_pooled_peers {
                 return Err(CelebornError::celeborn_io(format!(
                     "TransportClientFactory peer pool limit ({}) reached",
                     self.inner.max_pooled_peers
@@ -3350,12 +3823,21 @@ impl TransportClientFactory {
         }
 
         let num_conns = self.inner.num_connections_per_peer;
-        let pool = self
+        let host_entry = self
             .inner
             .connection_pool
-            .entry(peer_key)
-            .or_insert_with(|| Arc::new(ClientPool::new(num_conns)));
-        Ok(Arc::clone(pool.value()))
+            .entry(remote_host.to_string())
+            .or_insert_with(|| RwLock::new(Vec::with_capacity(1)));
+        let mut ports = host_entry.value().write();
+        for (port, pool) in ports.iter() {
+            if *port == remote_port {
+                return Ok(Arc::clone(pool));
+            }
+        }
+        let pool = Arc::new(ClientPool::new(num_conns));
+        ports.push((remote_port, Arc::clone(&pool)));
+        self.inner.pooled_peer_count.fetch_add(1, Ordering::AcqRel);
+        Ok(pool)
     }
 
     /// Creates a brand new unpooled [`TransportClient`] connected to `(remote_host, remote_port)`.
@@ -3537,23 +4019,53 @@ impl TransportClientFactory {
                     conn_options,
                 )
             }
-        } else if let Some(ref limiter) = self.inner.channels_limiter {
-            let limited = limiter.wrap_stream(tcp_stream);
-            TransportClient::from_stream(
-                limited,
-                self.inner.conf.clone(),
-                local_addr,
-                Some(remote_addr),
-                conn_options,
-            )
         } else {
-            TransportClient::from_stream(
-                tcp_stream,
-                self.inner.conf.clone(),
-                local_addr,
-                Some(remote_addr),
-                conn_options,
-            )
+            #[cfg(not(test))]
+            {
+                TransportClient::from_tcp_stream(
+                    tcp_stream,
+                    self.inner.channels_limiter.as_ref(),
+                    self.inner.conf.clone(),
+                    local_addr,
+                    Some(remote_addr),
+                    conn_options,
+                )
+            }
+            #[cfg(test)]
+            {
+                match tcp_stream {
+                    crate::transport::test_net::TestStream::Tcp(tcp) => {
+                        TransportClient::from_tcp_stream(
+                            tcp,
+                            self.inner.channels_limiter.as_ref(),
+                            self.inner.conf.clone(),
+                            local_addr,
+                            Some(remote_addr),
+                            conn_options,
+                        )
+                    }
+                    other => {
+                        if let Some(ref limiter) = self.inner.channels_limiter {
+                            let limited = limiter.wrap_stream(other);
+                            TransportClient::from_stream(
+                                limited,
+                                self.inner.conf.clone(),
+                                local_addr,
+                                Some(remote_addr),
+                                conn_options,
+                            )
+                        } else {
+                            TransportClient::from_stream(
+                                other,
+                                self.inner.conf.clone(),
+                                local_addr,
+                                Some(remote_addr),
+                                conn_options,
+                            )
+                        }
+                    }
+                }
+            }
         };
 
         // Run all client bootstraps sequentially before returning the client.
@@ -3600,13 +4112,14 @@ impl TransportClientFactory {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.close_notify.notify_waiters();
 
-        let pools: Vec<Arc<ClientPool>> = self
-            .inner
-            .connection_pool
-            .iter()
-            .map(|entry| Arc::clone(entry.value()))
-            .collect();
+        let mut pools: Vec<Arc<ClientPool>> = Vec::new();
+        for entry in self.inner.connection_pool.iter() {
+            for (_, pool) in entry.value().read().iter() {
+                pools.push(Arc::clone(pool));
+            }
+        }
         self.inner.connection_pool.clear();
+        self.inner.pooled_peer_count.store(0, Ordering::Release);
 
         for pool in pools {
             for slot in &pool.slots {
@@ -5072,5 +5585,45 @@ mod tests {
         factory.close();
         task1.abort();
         task2.abort();
+    }
+
+    #[tokio::test]
+    async fn try_push_data_full_queue_returns_err_without_closing_channel() {
+        let (client_stream, _server_stream) = tokio::io::duplex(64);
+        let options = ConnectionOptions {
+            outbound_queue_capacity: 1,
+            ..ConnectionOptions::default()
+        };
+        let client = TransportClient::from_stream(
+            client_stream,
+            make_conf("replicate"),
+            None,
+            None,
+            options,
+        );
+
+        let payload = Bytes::from(vec![7u8; 256]);
+        let mut hit_full = false;
+        for i in 0..32 {
+            let msg = PushData::new(
+                1,
+                "app-1".to_string(),
+                format!("{i}-0"),
+                ManagedBuffer::from_bytes(payload.clone()),
+            );
+            let cb = rpc_callback(|_| {}, |_| {});
+            if let Err(returned) = client.try_push_data(msg, Duration::from_secs(5), cb) {
+                assert_eq!(returned.partition_unique_id, format!("{i}-0"));
+                hit_full = true;
+                break;
+            }
+        }
+
+        assert!(hit_full, "expected outbound queue saturation");
+        assert!(
+            client.is_active(),
+            "try_push_data must not close a healthy channel when outbound queue is full"
+        );
+        client.close();
     }
 }
