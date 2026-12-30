@@ -3381,6 +3381,7 @@ where
 
     if let Ok(host) = dns_lookup::get_hostname() {
         if let Ok(ips) = dns_lookup::lookup_host(&host) {
+            let ips: Vec<IpAddr> = ips.collect();
             if let Some(non_loopback) = ips
                 .iter()
                 .copied()

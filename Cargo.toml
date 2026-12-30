@@ -27,7 +27,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 crc = "3"
 dashmap = "6"
-dns-lookup = "2"
+dns-lookup = "4"
 futures = "0.3"
 hdfs-native = "0.12"
 hex = "0.4"
