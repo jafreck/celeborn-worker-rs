@@ -9,6 +9,7 @@
 //! - [`Role`], [`Source`], and [`AbstractSource`] (counters, gauges, meters, histograms, timers,
 //!   labeled metrics, sampling, stale timer cleanup, and Prometheus text exposition)
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1549,6 +1550,7 @@ pub struct AbstractSource {
     source_name: String,
     role: String,
     metric_registry: Arc<MetricRegistry>,
+    metrics_enabled: bool,
     metrics_sliding_window_size: usize,
     metrics_sample_rate: f64,
     metrics_collect_critical_enabled: bool,
@@ -1602,6 +1604,7 @@ impl AbstractSource {
     ) -> Self {
         let role = role.into();
         let source_name = source_name.into();
+        let metrics_enabled = conf.metrics_system_enable().unwrap_or(true);
         let metrics_sliding_window_size =
             conf.metrics_sliding_window_size().unwrap_or(4096).max(1) as usize;
         let metrics_sample_rate = conf.metrics_sample_rate().unwrap_or(1.0);
@@ -1647,6 +1650,7 @@ impl AbstractSource {
             source_name,
             role,
             metric_registry: Arc::new(MetricRegistry::new()),
+            metrics_enabled,
             metrics_sliding_window_size,
             metrics_sample_rate,
             metrics_collect_critical_enabled,
@@ -1672,6 +1676,11 @@ impl AbstractSource {
     #[inline]
     pub fn role(&self) -> &str {
         &self.role
+    }
+
+    #[inline]
+    pub fn is_metrics_enabled(&self) -> bool {
+        self.metrics_enabled
     }
 
     #[inline]
@@ -1732,6 +1741,15 @@ impl AbstractSource {
 
     /// Builds the internal deduplication key `metricsName{k="v",...}`,
     /// matching `AbstractSource.metricNameWithCustomizedLabels`.
+    #[inline]
+    fn metric_name_cow<'a>(&self, metrics_name: &'a str, labels: &Labels) -> Cow<'a, str> {
+        if labels.is_empty() && self.static_labels_string.is_empty() {
+            Cow::Borrowed(metrics_name)
+        } else {
+            Cow::Owned(self.metric_name_with_customized_labels(metrics_name, labels))
+        }
+    }
+
     pub fn metric_name_with_customized_labels(
         &self,
         metrics_name: &str,
@@ -1993,6 +2011,71 @@ impl AbstractSource {
         }
     }
 
+    #[inline]
+    pub fn should_sample_timer(&self) -> bool {
+        self.metrics_enabled && self.need_sample()
+    }
+
+    /// Times the execution of `f` under unlabeled `metrics_name` without allocating an active
+    /// timer key or touching `active_map`, preserving exact sliding-window snapshot semantics in
+    /// both metrics-enabled and metrics-disabled modes.
+    pub fn time_sampled<T, F>(&self, metrics_name: &str, f: F) -> T
+    where
+        F: FnOnce() -> T,
+    {
+        struct InlineTimerGuard<'a> {
+            source: &'a AbstractSource,
+            metrics_name: &'a str,
+            start: Option<Instant>,
+        }
+        impl Drop for InlineTimerGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(start) = self.start {
+                    self.source
+                        .record_timer_duration(self.metrics_name, start.elapsed());
+                }
+            }
+        }
+
+        let start = self.should_sample_timer().then(Instant::now);
+        let _guard = InlineTimerGuard {
+            source: self,
+            metrics_name,
+            start,
+        };
+        f()
+    }
+
+    /// Records a pre-measured `elapsed` duration directly onto unlabeled `metrics_name` without
+    /// allocating an active-timer key or inserting/removing from the active timer map.
+    pub fn record_timer_duration(&self, metrics_name: &str, elapsed: Duration) {
+        if !self.metrics_enabled {
+            return;
+        }
+        let empty = Labels::new();
+        let metric_name = self.metric_name_cow(metrics_name, &empty);
+        let maybe_snapshot = {
+            if let Some(pair) = self.named_timers.get(metric_name.as_ref()) {
+                let (named_timer, _) = pair.value();
+                named_timer.timer.update(elapsed);
+                let count = named_timer.timer.count();
+                let window = self.metrics_sliding_window_size as i64;
+                if window > 0 && count > 0 && count % window == 0 {
+                    Some(named_timer.clone())
+                } else {
+                    None
+                }
+            } else {
+                warn!("Metric {metric_name} not found!");
+                None
+            }
+        };
+
+        if let Some(named_timer) = maybe_snapshot {
+            self.add_timer_metrics(&named_timer);
+        }
+    }
+
     /// Times the execution of `f` under `(metrics_name, key)` with custom `labels`.
     /// Stops the timer even if `f` unwinds.
     pub fn sample_with_labels<T, F>(
@@ -2021,7 +2104,7 @@ impl AbstractSource {
             }
         }
 
-        let should_sample = self.need_sample();
+        let should_sample = self.metrics_enabled && self.need_sample();
         if should_sample {
             self.do_start_timer(metrics_name, key, labels);
         }
@@ -2036,13 +2119,15 @@ impl AbstractSource {
     }
 
     pub fn start_timer_with_labels(&self, metrics_name: &str, key: &str, labels: &Labels) {
-        if self.need_sample() {
+        if self.metrics_enabled && self.need_sample() {
             self.do_start_timer(metrics_name, key, labels);
         }
     }
 
     pub fn stop_timer_with_labels(&self, metrics_name: &str, key: &str, labels: &Labels) {
-        self.do_stop_timer(metrics_name, key, labels);
+        if self.metrics_enabled {
+            self.do_stop_timer(metrics_name, key, labels);
+        }
     }
 
     pub fn do_start_timer(&self, metrics_name: &str, key: &str, labels: &Labels) {
@@ -2091,6 +2176,9 @@ impl AbstractSource {
     /// Directly records a duration in nanoseconds on a labeled timer,
     /// auto-registering the timer if not already present.
     pub fn update_timer_with_labels(&self, metrics_name: &str, value_nanos: i64, labels: Labels) {
+        if !self.metrics_enabled {
+            return;
+        }
         let metric_name_with_label = self.metric_name_with_customized_labels(metrics_name, &labels);
         if !self.named_timers.contains_key(&metric_name_with_label) {
             self.add_timer_with_labels(metrics_name, labels);
@@ -2101,28 +2189,40 @@ impl AbstractSource {
     }
 
     pub fn inc_counter_one(&self, metrics_name: &str) {
+        if !self.metrics_enabled {
+            return;
+        }
         self.inc_counter_with_labels(metrics_name, 1, &Labels::new());
     }
 
     pub fn inc_counter_with_labels(&self, metrics_name: &str, inc_v: i64, labels: &Labels) {
-        let metric_name_with_label = self.metric_name_with_customized_labels(metrics_name, labels);
-        if let Some(counter) = self.named_counters.get(&metric_name_with_label) {
+        if !self.metrics_enabled {
+            return;
+        }
+        let metric_name = self.metric_name_cow(metrics_name, labels);
+        if let Some(counter) = self.named_counters.get(metric_name.as_ref()) {
             counter.value().counter.inc_by(inc_v);
         } else {
-            warn!("Metric {metric_name_with_label} not found!");
+            warn!("Metric {metric_name} not found!");
         }
     }
 
     pub fn update_histogram(&self, name: &str, value: i64) {
+        if !self.metrics_enabled {
+            return;
+        }
         self.update_histogram_with_labels(name, &Labels::new(), value);
     }
 
     pub fn update_histogram_with_labels(&self, name: &str, labels: &Labels, value: i64) {
-        let metric_name_with_label = self.metric_name_with_customized_labels(name, labels);
-        if let Some(hist) = self.named_histograms.get(&metric_name_with_label) {
+        if !self.metrics_enabled {
+            return;
+        }
+        let metric_name = self.metric_name_cow(name, labels);
+        if let Some(hist) = self.named_histograms.get(metric_name.as_ref()) {
             hist.value().histogram.update(value);
         } else {
-            warn!("Metric {metric_name_with_label} not found!");
+            warn!("Metric {metric_name} not found!");
         }
     }
 
