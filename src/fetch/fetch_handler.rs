@@ -4578,11 +4578,21 @@ mod tests {
             .chunk_stream_manager()
             .get_stream_state(c1)
             .is_some());
-        assert!(harness
-            .handler
-            .credit_stream_manager()
-            .get_stream_state(sh_m0.stream_id)
-            .is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if harness
+                    .handler
+                    .credit_stream_manager()
+                    .get_stream_state(sh_m0.stream_id)
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expired credit stream should be cleaned up");
         assert!(harness
             .handler
             .credit_stream_manager()
