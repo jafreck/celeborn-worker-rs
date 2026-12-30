@@ -2507,7 +2507,7 @@ impl HdfsFileWriter {
         if data.is_empty() {
             return Ok(0);
         }
-        let written = self.inner.write(data).await?;
+        let written = self.inner.write_bytes(data).await?;
         Ok(written)
     }
 
@@ -2574,7 +2574,7 @@ impl HdfsFileReader {
                 self.path
             )));
         }
-        self.inner.seek(target);
+        self.inner.set_position(target);
         Ok(())
     }
 
@@ -2583,7 +2583,7 @@ impl HdfsFileReader {
         if len == 0 {
             return Ok(Bytes::new());
         }
-        Ok(self.inner.read(len).await?)
+        Ok(self.inner.read_bytes(len).await?)
     }
 
     /// Reads up to `len` bytes starting at `offset` without modifying the cursor.
