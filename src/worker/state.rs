@@ -959,6 +959,12 @@ impl WorkerState {
         self.unavailable_peers.insert(peer, timestamp_ms);
     }
 
+    /// Returns `true` if any peer is currently recorded in the unavailable-peers registry.
+    #[inline]
+    pub fn has_unavailable_peers(&self) -> bool {
+        !self.unavailable_peers.is_empty()
+    }
+
     /// Returns `true` if `peer` is currently recorded in the unavailable-peers registry.
     pub fn is_peer_unavailable(&self, peer: &WorkerInfo) -> bool {
         self.unavailable_peers.contains_key(peer)

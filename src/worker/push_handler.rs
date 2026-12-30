@@ -19,7 +19,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::common::error::{CelebornError, Result as CelebornResult};
 use crate::common::utils::{ReduceBatchHeader, Utils};
@@ -45,7 +45,7 @@ use crate::transport::protocol::{
 use crate::transport::server::BaseMessageHandler;
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::worker::state::{MapperAttempts, WorkerState};
@@ -178,30 +178,29 @@ impl RpcResponseCallback for SimpleRpcResponseCallback {
 }
 
 /// Wraps an [`RpcResponseCallback`] with a `WorkerSource` timer that starts on construction and
-/// stops at most once when the response completes (or on drop).
+/// stops at most once when the response completes (or on drop) without allocating a `String`
+/// timer key or inserting into the active-timer `DashMap`.
 ///
 /// Mirrors `PushDataHandler.RpcResponseCallbackWithTimer`.
 pub struct RpcResponseCallbackWithTimer {
     source: Arc<WorkerSource>,
     metric_name: &'static str,
-    key: String,
+    start_time: Instant,
     callback: Arc<dyn RpcResponseCallback>,
     stopped: AtomicBool,
 }
 
 impl RpcResponseCallbackWithTimer {
-    /// Starts `metric_name` timer for `key` and wraps `callback`.
+    /// Starts timing `metric_name` on the stack and wraps `callback`.
     pub fn new(
         source: Arc<WorkerSource>,
         metric_name: &'static str,
-        key: String,
         callback: Arc<dyn RpcResponseCallback>,
     ) -> Self {
-        source.start_timer(metric_name, &key);
         Self {
             source,
             metric_name,
-            key,
+            start_time: Instant::now(),
             callback,
             stopped: AtomicBool::new(false),
         }
@@ -210,7 +209,8 @@ impl RpcResponseCallbackWithTimer {
     #[inline]
     fn stop_timer_once(&self) {
         if !self.stopped.swap(true, Ordering::AcqRel) {
-            self.source.stop_timer(self.metric_name, &self.key);
+            self.source
+                .record_timer_duration(self.metric_name, self.start_time.elapsed());
         }
     }
 }
@@ -402,7 +402,10 @@ impl WrappedMapRpcCallback {
         timer_key: String,
         callback: Arc<dyn RpcResponseCallback>,
     ) -> Self {
-        worker_source.start_timer(timer_metric, &timer_key);
+        let timer_enabled = worker_source.is_metrics_enabled();
+        if timer_enabled {
+            worker_source.start_timer(timer_metric, &timer_key);
+        }
         Self {
             worker_source,
             message_type,
@@ -410,7 +413,7 @@ impl WrappedMapRpcCallback {
             timer_metric,
             timer_key,
             callback,
-            timer_stopped: AtomicBool::new(false),
+            timer_stopped: AtomicBool::new(!timer_enabled),
         }
     }
 
@@ -512,6 +515,431 @@ impl RpcResponseCallback for WrappedMapRpcCallback {
 impl Drop for WrappedMapRpcCallback {
     fn drop(&mut self) {
         self.stop_timer_once();
+    }
+}
+
+fn fail_replicated_push_data(
+    callback: &Arc<dyn RpcResponseCallback>,
+    worker_source: &WorkerSource,
+    file_writer: &PartitionDataWriter,
+    shuffle_key: &str,
+    err: CelebornError,
+) {
+    error!(
+        shuffle_key = %shuffle_key,
+        writer = %file_writer,
+        error = %err,
+        "PushData replication failed for shuffle: {}, writer: {}",
+        shuffle_key,
+        file_writer
+    );
+    let mapped = classify_replica_failure(worker_source, err);
+    callback.on_failure(mapped);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_replicated_push_data(
+    callback: &Arc<dyn RpcResponseCallback>,
+    worker_source: &WorkerSource,
+    file_writer: &PartitionDataWriter,
+    congestion_controller: Option<&CongestionController>,
+    shuffle_key: &str,
+    soft_split: bool,
+    local_res: CelebornResult<StatusCode>,
+    replica_res: CelebornResult<Bytes>,
+) {
+    match replica_res {
+        Ok(response) => match local_res {
+            Ok(status) => {
+                if status != StatusCode::Success {
+                    callback.on_success(single_status_bytes(status));
+                } else if !response.is_empty() {
+                    callback.on_success(response);
+                } else if soft_split {
+                    callback.on_success(single_status_bytes(StatusCode::SoftSplit));
+                } else if is_writer_user_congested(congestion_controller, file_writer) {
+                    callback.on_success(single_status_bytes(
+                        StatusCode::PushDataSuccessPrimaryCongested,
+                    ));
+                } else {
+                    callback.on_success(Bytes::new());
+                }
+            }
+            Err(local_err) => callback.on_failure(local_err),
+        },
+        Err(err) => {
+            fail_replicated_push_data(callback, worker_source, file_writer, shuffle_key, err)
+        }
+    }
+}
+
+fn fail_replicated_push_merged_data(
+    merged_cb: &PushMergedDataCallback,
+    worker_source: &WorkerSource,
+    shuffle_key: &str,
+    err: CelebornError,
+) {
+    error!(
+        shuffle_key = %shuffle_key,
+        error = %err,
+        "PushMergedData replicate failed for shuffle: {}",
+        shuffle_key
+    );
+    let mapped = classify_replica_failure(worker_source, err);
+    merged_cb.on_failure(mapped);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_replicated_push_merged_data(
+    merged_cb: &PushMergedDataCallback,
+    worker_source: &WorkerSource,
+    first_writer: Option<&PartitionDataWriter>,
+    congestion_controller: Option<&CongestionController>,
+    shuffle_key: &str,
+    map_id: i32,
+    attempt_id: i32,
+    total_partitions: usize,
+    local_res: CelebornResult<Vec<StatusCode>>,
+    replica_res: CelebornResult<Bytes>,
+) {
+    match replica_res {
+        Ok(response) => match local_res {
+            Ok(local_result) => {
+                for (idx, &code) in local_result.iter().enumerate() {
+                    if code == StatusCode::HardSplit {
+                        merged_cb.add_split_partition(idx, StatusCode::HardSplit);
+                    }
+                }
+
+                let (replica_reason, remainder) = if !response.is_empty() {
+                    (response[0], response.slice(1..))
+                } else {
+                    (StatusCode::Success.value(), Bytes::new())
+                };
+
+                if replica_reason == StatusCode::HardSplit.value()
+                    || replica_reason == StatusCode::SoftSplit.value()
+                {
+                    if !remainder.is_empty() {
+                        match decode_replica_split_partition_info(remainder) {
+                            Ok(pb_info) => {
+                                if let Err(err) = merged_cb.union_replica_split_partitions(
+                                    &pb_info.split_partition_indexes,
+                                    &pb_info.status_codes,
+                                ) {
+                                    merged_cb.on_failure(err);
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                merged_cb.on_failure(err);
+                                return;
+                            }
+                        }
+                    } else {
+                        // Rolling-upgrade compatibility with pre-CELEBORN-1721 replicas.
+                        warn!(
+                            shuffle_key = %shuffle_key,
+                            map_id,
+                            attempt_id,
+                            "The response status from the replica (shuffle {} map {} attempt {}) is HARD_SPLIT, but no PbPushMergedDataSplitPartitionInfo is present.",
+                            shuffle_key,
+                            map_id,
+                            attempt_id
+                        );
+                        for idx in 0..total_partitions {
+                            merged_cb.add_split_partition(idx, StatusCode::HardSplit);
+                        }
+                    }
+                    merged_cb.on_success(StatusCode::HardSplit);
+                    return;
+                }
+
+                let primary_congested = first_writer
+                    .is_some_and(|fw| is_writer_user_congested(congestion_controller, fw));
+                if primary_congested {
+                    merged_cb.on_success(StatusCode::PushDataSuccessPrimaryCongested);
+                } else if replica_reason == StatusCode::PushDataSuccessReplicaCongested.value() {
+                    merged_cb.on_success(StatusCode::PushDataSuccessReplicaCongested);
+                } else {
+                    merged_cb.on_success(StatusCode::Success);
+                }
+            }
+            Err(local_err) => merged_cb.on_failure(local_err),
+        },
+        Err(err) => fail_replicated_push_merged_data(merged_cb, worker_source, shuffle_key, err),
+    }
+}
+
+struct ReplicatePushJoinState {
+    local_result: Option<CelebornResult<StatusCode>>,
+    replica_result: Option<CelebornResult<Bytes>>,
+    completed: bool,
+}
+
+/// Lightweight callback joining local primary write completion with non-blocking replica
+/// `TransportClient::try_push_data` completion without spawning a per-packet Tokio task.
+struct ReplicatePushDataJoin {
+    callback: Arc<dyn RpcResponseCallback>,
+    worker_source: Arc<WorkerSource>,
+    file_writer: Arc<PartitionDataWriter>,
+    congestion_controller: Option<Arc<CongestionController>>,
+    shuffle_key: String,
+    soft_split: bool,
+    _permit: OwnedSemaphorePermit,
+    state: Mutex<ReplicatePushJoinState>,
+}
+
+impl ReplicatePushDataJoin {
+    fn new(
+        callback: Arc<dyn RpcResponseCallback>,
+        worker_source: Arc<WorkerSource>,
+        file_writer: Arc<PartitionDataWriter>,
+        congestion_controller: Option<Arc<CongestionController>>,
+        shuffle_key: String,
+        soft_split: bool,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            callback,
+            worker_source,
+            file_writer,
+            congestion_controller,
+            shuffle_key,
+            soft_split,
+            _permit: permit,
+            state: Mutex::new(ReplicatePushJoinState {
+                local_result: None,
+                replica_result: None,
+                completed: false,
+            }),
+        }
+    }
+
+    fn complete_local(&self, local_result: CelebornResult<StatusCode>) {
+        let ready = {
+            let mut guard = self.state.lock();
+            if guard.completed {
+                return;
+            }
+            guard.local_result = Some(local_result);
+            if guard.replica_result.is_some() {
+                guard.completed = true;
+                Some((
+                    guard.local_result.take().expect("just set"),
+                    guard.replica_result.take().expect("checked is_some"),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((local_res, replica_res)) = ready {
+            finish_replicated_push_data(
+                &self.callback,
+                &self.worker_source,
+                &self.file_writer,
+                self.congestion_controller.as_deref(),
+                &self.shuffle_key,
+                self.soft_split,
+                local_res,
+                replica_res,
+            );
+        }
+    }
+}
+
+impl RpcResponseCallback for ReplicatePushDataJoin {
+    fn on_success(&self, response: Bytes) {
+        let ready = {
+            let mut guard = self.state.lock();
+            if guard.completed {
+                return;
+            }
+            guard.replica_result = Some(Ok(response));
+            if guard.local_result.is_some() {
+                guard.completed = true;
+                Some((
+                    guard.local_result.take().expect("checked is_some"),
+                    guard.replica_result.take().expect("just set"),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((local_res, replica_res)) = ready {
+            finish_replicated_push_data(
+                &self.callback,
+                &self.worker_source,
+                &self.file_writer,
+                self.congestion_controller.as_deref(),
+                &self.shuffle_key,
+                self.soft_split,
+                local_res,
+                replica_res,
+            );
+        }
+    }
+
+    fn on_failure(&self, error: CelebornError) {
+        let should_fail = {
+            let mut guard = self.state.lock();
+            if guard.completed {
+                false
+            } else {
+                guard.completed = true;
+                true
+            }
+        };
+        if should_fail {
+            fail_replicated_push_data(
+                &self.callback,
+                &self.worker_source,
+                &self.file_writer,
+                &self.shuffle_key,
+                error,
+            );
+        }
+    }
+}
+
+struct ReplicatePushMergedJoinState {
+    local_result: Option<CelebornResult<Vec<StatusCode>>>,
+    replica_result: Option<CelebornResult<Bytes>>,
+    completed: bool,
+}
+
+/// Lightweight callback joining local `PushMergedData` write completion with non-blocking
+/// replica `TransportClient::try_push_merged_data` completion without spawning a Tokio task.
+struct ReplicatePushMergedDataJoin {
+    merged_cb: Arc<PushMergedDataCallback>,
+    worker_source: Arc<WorkerSource>,
+    first_writer: Option<Arc<PartitionDataWriter>>,
+    congestion_controller: Option<Arc<CongestionController>>,
+    shuffle_key: String,
+    map_id: i32,
+    attempt_id: i32,
+    total_partitions: usize,
+    _permit: OwnedSemaphorePermit,
+    state: Mutex<ReplicatePushMergedJoinState>,
+}
+
+impl ReplicatePushMergedDataJoin {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        merged_cb: Arc<PushMergedDataCallback>,
+        worker_source: Arc<WorkerSource>,
+        first_writer: Option<Arc<PartitionDataWriter>>,
+        congestion_controller: Option<Arc<CongestionController>>,
+        shuffle_key: String,
+        map_id: i32,
+        attempt_id: i32,
+        total_partitions: usize,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            merged_cb,
+            worker_source,
+            first_writer,
+            congestion_controller,
+            shuffle_key,
+            map_id,
+            attempt_id,
+            total_partitions,
+            _permit: permit,
+            state: Mutex::new(ReplicatePushMergedJoinState {
+                local_result: None,
+                replica_result: None,
+                completed: false,
+            }),
+        }
+    }
+
+    fn complete_local(&self, local_result: CelebornResult<Vec<StatusCode>>) {
+        let ready = {
+            let mut guard = self.state.lock();
+            if guard.completed {
+                return;
+            }
+            guard.local_result = Some(local_result);
+            if guard.replica_result.is_some() {
+                guard.completed = true;
+                Some((
+                    guard.local_result.take().expect("just set"),
+                    guard.replica_result.take().expect("checked is_some"),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((local_res, replica_res)) = ready {
+            finish_replicated_push_merged_data(
+                &self.merged_cb,
+                &self.worker_source,
+                self.first_writer.as_deref(),
+                self.congestion_controller.as_deref(),
+                &self.shuffle_key,
+                self.map_id,
+                self.attempt_id,
+                self.total_partitions,
+                local_res,
+                replica_res,
+            );
+        }
+    }
+}
+
+impl RpcResponseCallback for ReplicatePushMergedDataJoin {
+    fn on_success(&self, response: Bytes) {
+        let ready = {
+            let mut guard = self.state.lock();
+            if guard.completed {
+                return;
+            }
+            guard.replica_result = Some(Ok(response));
+            if guard.local_result.is_some() {
+                guard.completed = true;
+                Some((
+                    guard.local_result.take().expect("checked is_some"),
+                    guard.replica_result.take().expect("just set"),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((local_res, replica_res)) = ready {
+            finish_replicated_push_merged_data(
+                &self.merged_cb,
+                &self.worker_source,
+                self.first_writer.as_deref(),
+                self.congestion_controller.as_deref(),
+                &self.shuffle_key,
+                self.map_id,
+                self.attempt_id,
+                self.total_partitions,
+                local_res,
+                replica_res,
+            );
+        }
+    }
+
+    fn on_failure(&self, error: CelebornError) {
+        let should_fail = {
+            let mut guard = self.state.lock();
+            if guard.completed {
+                false
+            } else {
+                guard.completed = true;
+                true
+            }
+        };
+        if should_fail {
+            fail_replicated_push_merged_data(
+                &self.merged_cb,
+                &self.worker_source,
+                &self.shuffle_key,
+                error,
+            );
+        }
     }
 }
 
@@ -1002,18 +1430,21 @@ impl PushDataHandler {
         }
 
         let worker_source = self.worker_source();
-        let timer_metric = if is_primary {
-            WorkerSource::PRIMARY_PUSH_DATA_TIME
-        } else {
-            WorkerSource::REPLICA_PUSH_DATA_TIME
-        };
         let callback_with_timer: Arc<dyn RpcResponseCallback> =
-            Arc::new(RpcResponseCallbackWithTimer::new(
-                Arc::clone(&worker_source),
-                timer_metric,
-                push_data.request_id.to_string(),
-                callback,
-            ));
+            if worker_source.should_sample_timer() {
+                let timer_metric = if is_primary {
+                    WorkerSource::PRIMARY_PUSH_DATA_TIME
+                } else {
+                    WorkerSource::REPLICA_PUSH_DATA_TIME
+                };
+                Arc::new(RpcResponseCallbackWithTimer::new(
+                    Arc::clone(&worker_source),
+                    timer_metric,
+                    callback,
+                ))
+            } else {
+                callback
+            };
 
         let body = match push_data.body.to_bytes() {
             Ok(bytes) => bytes,
@@ -1104,27 +1535,31 @@ impl PushDataHandler {
         }
 
         if do_replicate {
-            let Some(peer) = working_partition.peer().cloned() else {
+            let Some(peer) = working_partition.peer() else {
                 file_writer.decrement_pending_writes();
                 callback_with_timer.on_failure(CelebornError::celeborn_io_status(
                     StatusCode::PushDataCreateConnectionFailReplica,
                 ));
                 return;
             };
-            let peer_worker = peer_worker_info(&peer);
-            let location_for_log = working_partition.partition_location().clone();
 
-            if self.state.is_peer_unavailable(&peer_worker) {
-                file_writer.decrement_pending_writes();
-                Self::handle_push_data_connection_fail(
-                    &worker_source,
-                    &callback_with_timer,
-                    &location_for_log,
-                );
-                return;
+            if self.state.has_unavailable_peers() {
+                let peer_worker = peer_worker_info(peer);
+                if self.state.is_peer_unavailable(&peer_worker) {
+                    let location_for_log = working_partition.partition_location().clone();
+                    file_writer.decrement_pending_writes();
+                    Self::handle_push_data_connection_fail(
+                        &worker_source,
+                        &callback_with_timer,
+                        &location_for_log,
+                    );
+                    return;
+                }
             }
 
             let Some(factory) = self.state.replicate_client_factory() else {
+                let peer_worker = peer_worker_info(peer);
+                let location_for_log = working_partition.partition_location().clone();
                 file_writer.decrement_pending_writes();
                 self.state
                     .mark_peer_unavailable(peer_worker, (self.clock)());
@@ -1136,6 +1571,66 @@ impl PushDataHandler {
                 return;
             };
 
+            let partition_id = working_partition.partition_location().id;
+            let slot_partition = if self.worker_replicate_random_connection_enabled {
+                -1
+            } else {
+                partition_id
+            };
+
+            // Fast path: reuse cached active peer client without spawning a Tokio task, while
+            // strictly honoring `replicate_semaphore` and outbound queue backpressure (falling back
+            // to the async path if either is momentarily saturated rather than closing the peer
+            // channel).
+            let mut partition_unique_id = partition_unique_id;
+            if let Ok(replicate_port) = u16::try_from(peer.replicate_port) {
+                if let (Ok(permit), Some(client)) = (
+                    Arc::clone(&self.replicate_semaphore).try_acquire_owned(),
+                    factory.get_cached_client(&peer.host, replicate_port, slot_partition),
+                ) {
+                    let timeout = self.push_timeout_duration(&shuffle_key);
+                    let join = Arc::new(ReplicatePushDataJoin::new(
+                        Arc::clone(&callback_with_timer),
+                        Arc::clone(&worker_source),
+                        Arc::clone(&file_writer),
+                        self.active_congestion_controller(),
+                        shuffle_key.clone(),
+                        soft_split,
+                        permit,
+                    ));
+                    let new_push_data = PushData::new(
+                        PartitionMode::Replica.mode(),
+                        shuffle_key.clone(),
+                        partition_unique_id,
+                        ManagedBuffer::from_bytes(body.clone()),
+                    );
+                    match client.try_push_data(
+                        new_push_data,
+                        timeout,
+                        Arc::clone(&join) as Arc<dyn RpcResponseCallback>,
+                    ) {
+                        Ok(_) => {
+                            let write_result = self.write_local_data_single(
+                                &file_writer,
+                                &body,
+                                &shuffle_key,
+                                is_primary,
+                                &worker_source,
+                            );
+                            join.complete_local(write_result);
+                            return;
+                        }
+                        Err(returned) => {
+                            partition_unique_id = returned.partition_unique_id;
+                        }
+                    }
+                }
+            }
+
+            let peer = peer.clone();
+            let peer_worker = peer_worker_info(&peer);
+            let location_for_log = working_partition.partition_location().clone();
+
             let Some(handle) = self.resolve_runtime_handle() else {
                 file_writer.decrement_pending_writes();
                 Self::handle_push_data_connection_fail(
@@ -1146,7 +1641,7 @@ impl PushDataHandler {
                 return;
             };
 
-            let (write_tx, write_rx) = oneshot::channel::<CelebornResult<Vec<StatusCode>>>();
+            let (write_tx, write_rx) = oneshot::channel::<CelebornResult<StatusCode>>();
 
             let state = Arc::clone(&self.state);
             let ws = Arc::clone(&worker_source);
@@ -1154,10 +1649,9 @@ impl PushDataHandler {
             let fw_for_repl = Arc::clone(&file_writer);
             let body_for_repl = body.clone();
             let shuffle_key_for_repl = shuffle_key.clone();
-            let unique_id_for_repl = partition_unique_id.clone();
+            let unique_id_for_repl = partition_unique_id;
             let timeout = self.push_timeout_duration(&shuffle_key);
             let random_conn = self.worker_replicate_random_connection_enabled;
-            let partition_id = location_for_log.id;
             let clock = Arc::clone(&self.clock);
             let semaphore = Arc::clone(&self.replicate_semaphore);
             let congestion_controller = self.active_congestion_controller();
@@ -1171,7 +1665,7 @@ impl PushDataHandler {
                     }
                 };
 
-                if state.is_peer_unavailable(&peer_worker) {
+                if state.has_unavailable_peers() && state.is_peer_unavailable(&peer_worker) {
                     Self::handle_push_data_connection_fail(&ws, &cb, &location_for_log);
                     return;
                 }
@@ -1224,72 +1718,53 @@ impl PushDataHandler {
                 );
 
                 match client.push_data_async(new_push_data, timeout).await {
-                    Ok(response) => match write_rx.await {
-                        Ok(Ok(local_result)) => {
-                            let status = local_result
-                                .first()
-                                .copied()
-                                .unwrap_or(StatusCode::Success);
-                            if status != StatusCode::Success {
-                                cb.on_success(single_status_bytes(status));
-                            } else if !response.is_empty() {
-                                cb.on_success(response);
-                            } else if soft_split {
-                                cb.on_success(single_status_bytes(StatusCode::SoftSplit));
-                            } else if is_writer_user_congested(
-                                congestion_controller.as_deref(),
-                                &fw_for_repl,
-                            ) {
-                                cb.on_success(single_status_bytes(
-                                    StatusCode::PushDataSuccessPrimaryCongested,
-                                ));
-                            } else {
-                                cb.on_success(Bytes::new());
-                            }
-                        }
-                        Ok(Err(local_err)) => cb.on_failure(local_err),
-                        Err(_) => cb.on_failure(CelebornError::celeborn_io_status(
-                            StatusCode::PushDataWriteFailPrimary,
-                        )),
-                    },
-                    Err(err) => {
-                        error!(
-                            shuffle_key = %shuffle_key_for_repl,
-                            partition_location = %location_for_log,
-                            error = %err,
-                            "PushData replication failed for shuffle: {}, partitionLocation: {}",
-                            shuffle_key_for_repl,
-                            location_for_log
+                    Ok(response) => {
+                        let local_res = write_rx.await.unwrap_or_else(|_| {
+                            Err(CelebornError::celeborn_io_status(
+                                StatusCode::PushDataWriteFailPrimary,
+                            ))
+                        });
+                        finish_replicated_push_data(
+                            &cb,
+                            &ws,
+                            &fw_for_repl,
+                            congestion_controller.as_deref(),
+                            &shuffle_key_for_repl,
+                            soft_split,
+                            local_res,
+                            Ok(response),
                         );
-                        let mapped = classify_replica_failure(&ws, err);
-                        cb.on_failure(mapped);
+                    }
+                    Err(err) => {
+                        fail_replicated_push_data(
+                            &cb,
+                            &ws,
+                            &fw_for_repl,
+                            &shuffle_key_for_repl,
+                            err,
+                        );
                     }
                 }
             });
 
-            let write_result = self.write_local_data(
-                &[Some(file_writer)],
+            let write_result = self.write_local_data_single(
+                &file_writer,
                 &body,
                 &shuffle_key,
                 is_primary,
-                None,
-                &[],
                 &worker_source,
             );
             let _ = write_tx.send(write_result);
         } else {
-            let write_result = self.write_local_data(
-                &[Some(Arc::clone(&file_writer))],
+            let write_result = self.write_local_data_single(
+                &file_writer,
                 &body,
                 &shuffle_key,
                 is_primary,
-                None,
-                &[],
                 &worker_source,
             );
             match write_result {
-                Ok(result) => {
-                    let status = result.first().copied().unwrap_or(StatusCode::Success);
+                Ok(status) => {
                     if status != StatusCode::Success {
                         callback_with_timer.on_success(single_status_bytes(status));
                     } else if soft_split {
@@ -1421,18 +1896,21 @@ impl PushDataHandler {
         let batch_offsets = push_merged_data.batch_offsets;
 
         let worker_source = self.worker_source();
-        let timer_metric = if is_primary {
-            WorkerSource::PRIMARY_PUSH_DATA_TIME
-        } else {
-            WorkerSource::REPLICA_PUSH_DATA_TIME
-        };
         let callback_with_timer: Arc<dyn RpcResponseCallback> =
-            Arc::new(RpcResponseCallbackWithTimer::new(
-                Arc::clone(&worker_source),
-                timer_metric,
-                push_merged_data.request_id.to_string(),
-                callback,
-            ));
+            if worker_source.should_sample_timer() {
+                let timer_metric = if is_primary {
+                    WorkerSource::PRIMARY_PUSH_DATA_TIME
+                } else {
+                    WorkerSource::REPLICA_PUSH_DATA_TIME
+                };
+                Arc::new(RpcResponseCallbackWithTimer::new(
+                    Arc::clone(&worker_source),
+                    timer_metric,
+                    callback,
+                ))
+            } else {
+                callback
+            };
         let push_merged_data_callback = Arc::new(PushMergedDataCallback::new(
             Arc::clone(&callback_with_timer),
             shuffle_key.clone(),
@@ -1643,7 +2121,7 @@ impl PushDataHandler {
                 ));
                 return;
             };
-            let Some(peer) = rep_wp.peer().cloned() else {
+            let Some(peer) = rep_wp.peer() else {
                 decrement_pending_for_range(
                     &file_writers,
                     &push_merged_data_callback,
@@ -1654,24 +2132,28 @@ impl PushDataHandler {
                 ));
                 return;
             };
-            let peer_worker = peer_worker_info(&peer);
-            let location_for_log = rep_wp.partition_location().clone();
 
-            if self.state.is_peer_unavailable(&peer_worker) {
-                decrement_pending_for_range(
-                    &file_writers,
-                    &push_merged_data_callback,
-                    total_file_writers,
-                );
-                Self::handle_push_merged_data_connection_fail(
-                    &worker_source,
-                    &push_merged_data_callback,
-                    &location_for_log,
-                );
-                return;
+            if self.state.has_unavailable_peers() {
+                let peer_worker = peer_worker_info(peer);
+                if self.state.is_peer_unavailable(&peer_worker) {
+                    let location_for_log = rep_wp.partition_location().clone();
+                    decrement_pending_for_range(
+                        &file_writers,
+                        &push_merged_data_callback,
+                        total_file_writers,
+                    );
+                    Self::handle_push_merged_data_connection_fail(
+                        &worker_source,
+                        &push_merged_data_callback,
+                        &location_for_log,
+                    );
+                    return;
+                }
             }
 
             let Some(factory) = self.state.replicate_client_factory() else {
+                let peer_worker = peer_worker_info(peer);
+                let location_for_log = rep_wp.partition_location().clone();
                 decrement_pending_for_range(
                     &file_writers,
                     &push_merged_data_callback,
@@ -1686,6 +2168,71 @@ impl PushDataHandler {
                 );
                 return;
             };
+
+            let partition_id = rep_wp.partition_location().id;
+            let slot_partition = if self.worker_replicate_random_connection_enabled {
+                -1
+            } else {
+                partition_id
+            };
+
+            // Fast path: reuse cached active peer client without spawning a Tokio task, while
+            // strictly honoring `replicate_semaphore` and outbound queue backpressure.
+            let mut partition_unique_ids = partition_unique_ids;
+            if let Ok(replicate_port) = u16::try_from(peer.replicate_port) {
+                if let (Ok(permit), Some(client)) = (
+                    Arc::clone(&self.replicate_semaphore).try_acquire_owned(),
+                    factory.get_cached_client(&peer.host, replicate_port, slot_partition),
+                ) {
+                    let first_writer = file_writers.iter().find_map(|w| w.clone());
+                    let total_partitions = partition_id_to_locations.len();
+                    let timeout = self.push_timeout_duration(&shuffle_key);
+                    let join = Arc::new(ReplicatePushMergedDataJoin::new(
+                        Arc::clone(&push_merged_data_callback),
+                        Arc::clone(&worker_source),
+                        first_writer,
+                        self.active_congestion_controller(),
+                        shuffle_key.clone(),
+                        map_id,
+                        attempt_id,
+                        total_partitions,
+                        permit,
+                    ));
+                    let new_push_merged_data = PushMergedData::new(
+                        PartitionMode::Replica.mode(),
+                        shuffle_key.clone(),
+                        partition_unique_ids,
+                        batch_offsets.clone(),
+                        ManagedBuffer::from_bytes(body.clone()),
+                    );
+                    match client.try_push_merged_data(
+                        new_push_merged_data,
+                        timeout,
+                        Arc::clone(&join) as Arc<dyn RpcResponseCallback>,
+                    ) {
+                        Ok(_) => {
+                            let write_result = self.write_local_data(
+                                &file_writers,
+                                &body,
+                                &shuffle_key,
+                                is_primary,
+                                Some(&batch_offsets),
+                                &hard_split_indexes,
+                                &worker_source,
+                            );
+                            join.complete_local(write_result);
+                            return;
+                        }
+                        Err(returned) => {
+                            partition_unique_ids = returned.partition_unique_ids;
+                        }
+                    }
+                }
+            }
+
+            let peer = peer.clone();
+            let peer_worker = peer_worker_info(&peer);
+            let location_for_log = rep_wp.partition_location().clone();
 
             let Some(handle) = self.resolve_runtime_handle() else {
                 decrement_pending_for_range(
@@ -1732,7 +2279,7 @@ impl PushDataHandler {
                     }
                 };
 
-                if state.is_peer_unavailable(&peer_worker) {
+                if state.has_unavailable_peers() && state.is_peer_unavailable(&peer_worker) {
                     Self::handle_push_merged_data_connection_fail(
                         &ws,
                         &merged_cb,
@@ -1793,86 +2340,32 @@ impl PushDataHandler {
                     .push_merged_data_async(new_push_merged_data, timeout)
                     .await
                 {
-                    Ok(response) => match write_rx.await {
-                        Ok(Ok(local_result)) => {
-                            for (idx, &code) in local_result.iter().enumerate() {
-                                if code == StatusCode::HardSplit {
-                                    merged_cb.add_split_partition(idx, StatusCode::HardSplit);
-                                }
-                            }
-
-                            let (replica_reason, remainder) = if !response.is_empty() {
-                                (response[0], response.slice(1..))
-                            } else {
-                                (StatusCode::Success.value(), Bytes::new())
-                            };
-
-                            if replica_reason == StatusCode::HardSplit.value()
-                                || replica_reason == StatusCode::SoftSplit.value()
-                            {
-                                if !remainder.is_empty() {
-                                    match decode_replica_split_partition_info(remainder) {
-                                        Ok(pb_info) => {
-                                            if let Err(err) = merged_cb
-                                                .union_replica_split_partitions(
-                                                    &pb_info.split_partition_indexes,
-                                                    &pb_info.status_codes,
-                                                )
-                                            {
-                                                merged_cb.on_failure(err);
-                                                return;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            merged_cb.on_failure(err);
-                                            return;
-                                        }
-                                    }
-                                } else {
-                                    // Rolling-upgrade compatibility with pre-CELEBORN-1721 replicas.
-                                    warn!(
-                                        shuffle_key = %shuffle_key_for_repl,
-                                        map_id,
-                                        attempt_id,
-                                        "The response status from the replica (shuffle {shuffle_key_for_repl} map {map_id} attempt {attempt_id}) is HARD_SPLIT, but no PbPushMergedDataSplitPartitionInfo is present."
-                                    );
-                                    for idx in 0..total_partitions {
-                                        merged_cb.add_split_partition(idx, StatusCode::HardSplit);
-                                    }
-                                }
-                                merged_cb.on_success(StatusCode::HardSplit);
-                                return;
-                            }
-
-                            let primary_congested = first_writer.as_ref().is_some_and(|fw| {
-                                is_writer_user_congested(congestion_controller.as_deref(), fw)
-                            });
-                            if primary_congested {
-                                merged_cb.on_success(StatusCode::PushDataSuccessPrimaryCongested);
-                            } else if replica_reason
-                                == StatusCode::PushDataSuccessReplicaCongested.value()
-                            {
-                                merged_cb.on_success(StatusCode::PushDataSuccessReplicaCongested);
-                            } else {
-                                merged_cb.on_success(StatusCode::Success);
-                            }
-                        }
-                        Ok(Err(local_err)) => merged_cb.on_failure(local_err),
-                        Err(_) => merged_cb.on_failure(CelebornError::celeborn_io_status(
-                            StatusCode::PushDataWriteFailPrimary,
-                        )),
-                    },
-                    Err(err) => {
-                        error!(
-                            shuffle_key = %shuffle_key_for_repl,
-                            partition_location = %location_for_log,
-                            error = %err,
-                            "PushMergedData replicate failed for shuffle: {}, partitionLocation: {}",
-                            shuffle_key_for_repl,
-                            location_for_log
+                    Ok(response) => {
+                        let local_res = write_rx.await.unwrap_or_else(|_| {
+                            Err(CelebornError::celeborn_io_status(
+                                StatusCode::PushDataWriteFailPrimary,
+                            ))
+                        });
+                        finish_replicated_push_merged_data(
+                            &merged_cb,
+                            &ws,
+                            first_writer.as_deref(),
+                            congestion_controller.as_deref(),
+                            &shuffle_key_for_repl,
+                            map_id,
+                            attempt_id,
+                            total_partitions,
+                            local_res,
+                            Ok(response),
                         );
-                        let mapped = classify_replica_failure(&ws, err);
-                        merged_cb.on_failure(mapped);
+                    }
+                    Err(err) => {
+                        fail_replicated_push_merged_data(
+                            &merged_cb,
+                            &ws,
+                            &shuffle_key_for_repl,
+                            err,
+                        );
                     }
                 }
             });
@@ -1949,27 +2442,23 @@ impl PushDataHandler {
         } else {
             WorkerSource::REPLICA_PUSH_DATA_TIME
         };
+        let timer_start = worker_source.should_sample_timer().then(Instant::now);
+        let stop_timer = |ws: &WorkerSource| {
+            if let Some(start) = timer_start {
+                ws.record_timer_duration(timer_metric, start.elapsed());
+            }
+        };
 
-        let working_partition =
-            self.get_working_partition(is_primary, &shuffle_key, &partition_unique_id);
-        let wrapped = Arc::new(WrappedMapRpcCallback::new(
-            Arc::clone(&worker_source),
-            MessageType::PushData,
-            working_partition
-                .as_ref()
-                .map(|wp| wp.partition_location().clone()),
-            timer_metric,
-            push_data.request_id.to_string(),
-            callback,
-        ));
-
-        let Some(working_partition) = working_partition else {
+        let Some(working_partition) =
+            self.get_working_partition(is_primary, &shuffle_key, &partition_unique_id)
+        else {
             warn!(
                 shuffle_key = %shuffle_key,
                 unique_id = %partition_unique_id,
                 "[handlePushData] Partition location wasn't found for task(shuffle {shuffle_key}, uniqueId {partition_unique_id})."
             );
-            wrapped.finish_direct_failure(CelebornError::celeborn_io_status(
+            stop_timer(&worker_source);
+            callback.on_failure(CelebornError::celeborn_io_status(
                 StatusCode::PushDataFailPartitionNotFound,
             ));
             return;
@@ -1977,21 +2466,22 @@ impl PushDataHandler {
 
         let file_writer = Arc::clone(working_partition.get_file_writer());
         if let Some(exception) = file_writer.get_exception() {
-            Self::fail_file_writer_exception(
+            stop_timer(&worker_source);
+            callback.on_failure(Self::file_writer_exception_error(
                 &worker_source,
                 MessageType::PushData,
                 is_primary,
                 &file_writer,
                 &exception,
-                &wrapped,
-            );
+            ));
             return;
         }
 
         let body = match push_data.body.to_bytes() {
             Ok(bytes) => bytes,
             Err(err) => {
-                wrapped.finish_direct_failure(CelebornError::Io(err));
+                stop_timer(&worker_source);
+                callback.on_failure(CelebornError::Io(err));
                 return;
             }
         };
@@ -2009,29 +2499,59 @@ impl PushDataHandler {
                 "[handleMapPartitionPushData] FileWriter is already closed! File path {path} length {len}"
             );
             file_writer.decrement_pending_writes();
-            wrapped.finish_direct_failure(CelebornError::celeborn_io("File already closed!"));
+            stop_timer(&worker_source);
+            callback.on_failure(CelebornError::celeborn_io("File already closed!"));
             return;
         }
 
-        let write_result = self.write_local_data(
-            &[Some(file_writer)],
+        let write_result = self.write_local_data_single(
+            &file_writer,
             &body,
             &shuffle_key,
             is_primary,
-            None,
-            &[],
             &worker_source,
         );
         match write_result {
-            Ok(result) => {
-                let status = result.first().copied().unwrap_or(StatusCode::Success);
-                if status != StatusCode::Success {
-                    wrapped.on_failure(CelebornError::celeborn_io("Write data failed!"));
+            Ok(StatusCode::Success) => {
+                stop_timer(&worker_source);
+                callback.on_success(Bytes::new());
+            }
+            Ok(_) => {
+                let err = CelebornError::celeborn_io("Write data failed!");
+                stop_timer(&worker_source);
+                let loc = working_partition.partition_location();
+                error!(
+                    msg_type = ?MessageType::PushData,
+                    partition_location = %loc,
+                    error = %err,
+                    "[handle{:?}.onFailure] partitionLocation: {}",
+                    MessageType::PushData,
+                    loc
+                );
+                worker_source.inc_counter(WorkerSource::REPLICATE_DATA_FAIL_COUNT, 1);
+                callback.on_failure(err);
+            }
+            Err(err) => {
+                stop_timer(&worker_source);
+                let loc = working_partition.partition_location();
+                error!(
+                    msg_type = ?MessageType::PushData,
+                    partition_location = %loc,
+                    error = %err,
+                    "[handle{:?}.onFailure] partitionLocation: {}",
+                    MessageType::PushData,
+                    loc
+                );
+                worker_source.inc_counter(WorkerSource::REPLICATE_DATA_FAIL_COUNT, 1);
+                if matches!(err, CelebornError::CelebornIo { .. }) {
+                    callback.on_failure(err);
                 } else {
-                    wrapped.on_success(Bytes::new());
+                    callback.on_failure(CelebornError::celeborn_io_status_with_source(
+                        StatusCode::ReplicateDataFailed,
+                        err,
+                    ));
                 }
             }
-            Err(err) => wrapped.on_failure(err),
         }
     }
 
@@ -2058,8 +2578,10 @@ impl PushDataHandler {
         };
 
         let worker_source = self.worker_source();
-        let channel_id = channel_id_for_client(client);
-        worker_source.record_app_active_connection(&channel_id, &decoded.shuffle_key);
+        if worker_source.is_metrics_app_level_enabled() {
+            let channel_id = channel_id_for_client(client);
+            worker_source.record_app_active_connection(&channel_id, &decoded.shuffle_key);
+        }
 
         if let Err(err) = self.check_auth_for_shuffle_key(client, &decoded.shuffle_key) {
             warn!(
@@ -2210,14 +2732,13 @@ impl PushDataHandler {
         }
     }
 
-    fn fail_file_writer_exception(
+    fn file_writer_exception_error(
         worker_source: &WorkerSource,
         message_type: MessageType,
         is_primary: bool,
         file_writer: &PartitionDataWriter,
         exception: &Arc<io::Error>,
-        wrapped: &WrappedMapRpcCallback,
-    ) {
+    ) -> CelebornError {
         warn!(
             msg_type = ?message_type,
             writer = %file_writer,
@@ -2249,10 +2770,7 @@ impl PushDataHandler {
                 StatusCode::SegmentStartFailReplica,
             ),
             other => {
-                wrapped.finish_direct_failure(CelebornError::celeborn_io(format!(
-                    "Not support {other:?} yet"
-                )));
-                return;
+                return CelebornError::celeborn_io(format!("Not support {other:?} yet"));
             }
         };
         let status = if is_primary {
@@ -2260,10 +2778,84 @@ impl PushDataHandler {
         } else {
             replica_code
         };
-        wrapped.finish_direct_failure(CelebornError::celeborn_io_status_with_source(
+        CelebornError::celeborn_io_status_with_source(
             status,
             io::Error::new(exception.kind(), exception.to_string()),
+        )
+    }
+
+    fn fail_file_writer_exception(
+        worker_source: &WorkerSource,
+        message_type: MessageType,
+        is_primary: bool,
+        file_writer: &PartitionDataWriter,
+        exception: &Arc<io::Error>,
+        wrapped: &WrappedMapRpcCallback,
+    ) {
+        wrapped.finish_direct_failure(Self::file_writer_exception_error(
+            worker_source,
+            message_type,
+            is_primary,
+            file_writer,
+            exception,
         ));
+    }
+
+    fn write_local_data_single(
+        &self,
+        fw: &PartitionDataWriter,
+        body: &Bytes,
+        shuffle_key: &str,
+        is_primary: bool,
+        worker_source: &WorkerSource,
+    ) -> CelebornResult<StatusCode> {
+        match fw.write(body.clone()) {
+            Ok(()) => {
+                worker_source.inc_counter(WorkerSource::WRITE_DATA_SUCCESS_COUNT, 1);
+                Ok(StatusCode::Success)
+            }
+            Err(err) => {
+                if is_already_closed_io_error(&err) {
+                    let (map_id, attempt_id) =
+                        ReduceBatchHeader::decode_map_attempt(body).unwrap_or((-1, -1));
+                    let ended_attempt = self
+                        .state
+                        .shuffle_mapper_attempts()
+                        .get(shuffle_key)
+                        .and_then(|attempts| {
+                            usize::try_from(map_id).ok().and_then(|m| attempts.get(m))
+                        })
+                        .unwrap_or(MapperAttempts::UNFINISHED_ATTEMPT);
+                    warn!(
+                        shuffle_key = %shuffle_key,
+                        map_id,
+                        attempt_id,
+                        ended_attempt,
+                        error = %err,
+                        "Append data failed for task(shuffle {shuffle_key}, map {map_id}, attempt {attempt_id}), caused by AlreadyClosedException, endedAttempt {ended_attempt}, error message: {err}"
+                    );
+                    worker_source.inc_counter(WorkerSource::WRITE_DATA_HARD_SPLIT_COUNT, 1);
+                    fw.decrement_pending_writes();
+                    worker_source.inc_counter(WorkerSource::WRITE_DATA_SUCCESS_COUNT, 1);
+                    Ok(StatusCode::HardSplit)
+                } else {
+                    error!(
+                        shuffle_key = %shuffle_key,
+                        writer = %fw,
+                        error = %err,
+                        "Exception encountered when write."
+                    );
+                    worker_source.inc_counter(WorkerSource::WRITE_DATA_FAIL_COUNT, 1);
+                    let cause = if is_primary {
+                        StatusCode::PushDataWriteFailPrimary
+                    } else {
+                        StatusCode::PushDataWriteFailReplica
+                    };
+                    fw.decrement_pending_writes();
+                    Err(CelebornError::celeborn_io_status_with_source(cause, err))
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2378,13 +2970,16 @@ impl PushDataHandler {
 impl BaseMessageHandler for PushDataHandler {
     fn receive(&self, client: &TransportClient, msg: RequestMessage) -> CelebornResult<()> {
         let worker_source = self.worker_source();
-        let channel_id = channel_id_for_client(client);
+        let track_app_conn = worker_source.is_metrics_app_level_enabled();
 
         match msg {
             RequestMessage::PushData(push_data) => {
                 let shuffle_key = push_data.shuffle_key.clone();
                 let request_id = push_data.request_id;
-                worker_source.record_app_active_connection(&channel_id, &shuffle_key);
+                if track_app_conn {
+                    let channel_id = channel_id_for_client(client);
+                    worker_source.record_app_active_connection(&channel_id, &shuffle_key);
+                }
                 let callback: Arc<dyn RpcResponseCallback> = Arc::new(
                     SimpleRpcResponseCallback::new(client.clone(), request_id, &shuffle_key),
                 );
@@ -2408,7 +3003,10 @@ impl BaseMessageHandler for PushDataHandler {
             RequestMessage::PushMergedData(push_merged_data) => {
                 let shuffle_key = push_merged_data.shuffle_key.clone();
                 let request_id = push_merged_data.request_id;
-                worker_source.record_app_active_connection(&channel_id, &shuffle_key);
+                if track_app_conn {
+                    let channel_id = channel_id_for_client(client);
+                    worker_source.record_app_active_connection(&channel_id, &shuffle_key);
+                }
                 let callback: Arc<dyn RpcResponseCallback> = Arc::new(
                     SimpleRpcResponseCallback::new(client.clone(), request_id, &shuffle_key),
                 );
