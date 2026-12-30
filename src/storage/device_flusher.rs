@@ -33,7 +33,6 @@ use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::future::BoxFuture;
 use parking_lot::{Condvar, Mutex, RwLock};
-use rand::Rng;
 use tracing::{debug, error, info, warn};
 
 use crate::storage::congestion::CongestionController;
@@ -1838,21 +1837,37 @@ pub trait FlushTask: Send {
 }
 
 fn write_all_vectored(mut file: &File, components: &[Bytes]) -> io::Result<()> {
+    if components.len() == 1 {
+        if !components[0].is_empty() {
+            file.write_all(&components[0])?;
+        }
+        return Ok(());
+    }
+
+    const STACK_IOV: usize = 64;
     let mut comp_idx = 0usize;
     let mut comp_offset = 0usize;
+    let mut stack_slices: [IoSlice<'_>; STACK_IOV] = [IoSlice::new(&[]); STACK_IOV];
 
     while comp_idx < components.len() {
-        let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(components.len() - comp_idx);
-        for (i, comp) in components.iter().enumerate().skip(comp_idx) {
-            let start = if i == comp_idx { comp_offset } else { 0 };
-            if start < comp.len() {
-                slices.push(IoSlice::new(&comp[start..]));
+        let mut count = 0usize;
+        let mut scan = comp_idx;
+        while scan < components.len() && count < STACK_IOV {
+            let start = if scan == comp_idx { comp_offset } else { 0 };
+            if start < components[scan].len() {
+                stack_slices[count] = IoSlice::new(&components[scan][start..]);
+                count += 1;
             }
+            scan += 1;
         }
-        if slices.is_empty() {
+        if count == 0 {
             break;
         }
-        let written = match file.write_vectored(&slices) {
+        let written = match if count == 1 {
+            file.write(stack_slices[0].as_ref())
+        } else {
+            file.write_vectored(&stack_slices[..count])
+        } {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -2850,59 +2865,59 @@ impl FlusherState {
         mut task: Box<dyn FlushTask>,
         copy_bytes: &mut Vec<u8>,
     ) {
-        let rand_id: u32 = rand::rng().random();
-        let key = format!("Flusher-{}-{rand_id}", self.flusher_name);
-        self.worker_source
-            .as_abstract()
-            .sample(self.flush_time_metric_name, &key, || {
-                let notifier = Arc::clone(task.notifier());
-                if !notifier.has_exception() {
-                    let begin_mono = monotonic_nanos();
-                    let begin_instant = Instant::now();
-                    self.last_begin_flush_time[worker_idx].store(begin_mono, Ordering::Release);
+        let run_body = || {
+            let notifier = Arc::clone(task.notifier());
+            if !notifier.has_exception() {
+                let begin_mono = monotonic_nanos();
+                let begin_instant = Instant::now();
+                self.last_begin_flush_time[worker_idx].store(begin_mono, Ordering::Release);
 
-                    let flush_res = catch_unwind(AssertUnwindSafe(|| task.flush(copy_bytes)));
-                    match flush_res {
-                        Ok(Ok(())) => {
-                            if let Some(ref metric) = self.flush_time_metric {
-                                let delta =
-                                    begin_instant.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-                                metric.update(delta);
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            notifier.set_exception(clone_io_error(&e));
-                            (self.io_error_handler)(&e, DiskStatus::ReadOrWriteFailure);
-                            warn!(
-                                flusher = %self.flusher_name,
-                                thread = worker_idx,
-                                error = %e,
-                                "Flusher thread encountered I/O exception"
-                            );
-                        }
-                        Err(_) => {
-                            let e = io::Error::other(format!(
-                                "Flusher-{}-thread-{worker_idx} task panicked",
-                                self.flusher_name
-                            ));
-                            notifier.set_exception(clone_io_error(&e));
-                            (self.io_error_handler)(&e, DiskStatus::ReadOrWriteFailure);
-                            error!(
-                                flusher = %self.flusher_name,
-                                thread = worker_idx,
-                                "Flusher thread caught task panic"
-                            );
+                let flush_res = catch_unwind(AssertUnwindSafe(|| task.flush(copy_bytes)));
+                match flush_res {
+                    Ok(Ok(())) => {
+                        if let Some(ref metric) = self.flush_time_metric {
+                            let delta =
+                                begin_instant.elapsed().as_nanos().min(i64::MAX as u128) as i64;
+                            metric.update(delta);
                         }
                     }
-
-                    self.last_begin_flush_time[worker_idx].store(-1, Ordering::Release);
+                    Ok(Err(e)) => {
+                        notifier.set_exception(clone_io_error(&e));
+                        (self.io_error_handler)(&e, DiskStatus::ReadOrWriteFailure);
+                        warn!(
+                            flusher = %self.flusher_name,
+                            thread = worker_idx,
+                            error = %e,
+                            "Flusher thread encountered I/O exception"
+                        );
+                    }
+                    Err(_) => {
+                        let e = io::Error::other(format!(
+                            "Flusher-{}-thread-{worker_idx} task panicked",
+                            self.flusher_name
+                        ));
+                        notifier.set_exception(clone_io_error(&e));
+                        (self.io_error_handler)(&e, DiskStatus::ReadOrWriteFailure);
+                        error!(
+                            flusher = %self.flusher_name,
+                            thread = worker_idx,
+                            "Flusher thread caught task panic"
+                        );
+                    }
                 }
 
-                let buffer = task.take_buffer();
-                let keep_buffer = task.keep_buffer();
-                self.return_buffer(buffer, keep_buffer);
-                notifier.dec_pending_flushes();
-            });
+                self.last_begin_flush_time[worker_idx].store(-1, Ordering::Release);
+            }
+
+            let buffer = task.take_buffer();
+            let keep_buffer = task.keep_buffer();
+            self.return_buffer(buffer, keep_buffer);
+            notifier.dec_pending_flushes();
+        };
+
+        self.worker_source
+            .as_abstract()
+            .time_sampled(self.flush_time_metric_name, run_body);
     }
 }
 
