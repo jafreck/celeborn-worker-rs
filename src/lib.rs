@@ -36,8 +36,12 @@ use crate::common::conf::CelebornConf;
 use crate::proto::domain::CelebornExitKind;
 use crate::worker::{Worker, WorkerArguments, WorkerArgumentsOutcome};
 
+/// Upstream Apache Celeborn protocol version tracked by this release.
+pub use crate::worker::UPSTREAM_CELEBORN_VERSION;
 /// CLI usage text for the `celeborn-worker` binary.
 pub use crate::worker::WORKER_USAGE;
+/// Formatted version string printed for `--version` / `-V`.
+pub use crate::worker::WORKER_VERSION;
 
 /// Error returned while configuring, binding, or starting a [`WorkerServer`].
 #[non_exhaustive]
@@ -74,6 +78,8 @@ pub enum StartArgsOutcome {
     Ready(WorkerServer),
     /// `--help` was requested; contains the formatted usage string.
     Help(String),
+    /// `--version` / `-V` was requested; contains the formatted version string.
+    Version(String),
 }
 
 /// Embeddable Apache Celeborn 0.7.0 compatible Rust Worker server.
@@ -110,6 +116,9 @@ impl WorkerServer {
             WorkerArgumentsOutcome::Parsed(args) => args,
             WorkerArgumentsOutcome::Help(usage) => {
                 return Ok(StartArgsOutcome::Help(usage.to_string()));
+            }
+            WorkerArgumentsOutcome::Version(version) => {
+                return Ok(StartArgsOutcome::Version(version.to_string()));
             }
         };
         worker_args
@@ -236,9 +245,6 @@ fn init_logging() {
 
 /// Runs the `celeborn-worker` CLI using the current process arguments and environment.
 pub async fn run_cli() -> ExitCode {
-    init_logging();
-    common::utils::SignalUtils::register_logger();
-
     let conf = CelebornConf::new();
     let worker_args = match WorkerArguments::parse(std::env::args().skip(1), &conf) {
         Ok(WorkerArgumentsOutcome::Parsed(args)) => args,
@@ -246,11 +252,18 @@ pub async fn run_cli() -> ExitCode {
             eprintln!("{usage}");
             return ExitCode::SUCCESS;
         }
+        Ok(WorkerArgumentsOutcome::Version(version)) => {
+            println!("{version}");
+            return ExitCode::SUCCESS;
+        }
         Err(err) => {
             eprintln!("Error: {err}\n\n{WORKER_USAGE}");
             return ExitCode::FAILURE;
         }
     };
+
+    init_logging();
+    common::utils::SignalUtils::register_logger();
 
     if let Err(err) = worker_args.apply_master_override(&conf) {
         error!(error = %err, "Invalid master URL argument");
@@ -306,6 +319,19 @@ mod tests {
         assert!(
             matches!(outcome, StartArgsOutcome::Help(usage) if usage.contains("Usage: Worker"))
         );
+    }
+
+    #[tokio::test]
+    async fn cli_version_returns_crate_and_celeborn_version() {
+        for flag in ["--version", "-V"] {
+            let outcome = WorkerServer::from_cli_args([flag]).await.unwrap();
+            assert!(matches!(
+                outcome,
+                StartArgsOutcome::Version(ref version)
+                    if version.contains(env!("CARGO_PKG_VERSION"))
+                        && version.contains(UPSTREAM_CELEBORN_VERSION)
+            ));
+        }
     }
 
     #[test]

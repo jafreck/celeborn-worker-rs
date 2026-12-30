@@ -85,6 +85,16 @@ pub const DEFAULT_REGISTER_RETRY_INTERVAL: Duration = Duration::from_millis(2_00
 /// Bounded capacity for the asynchronous expired-shuffle cleanup queue.
 pub const DEFAULT_CLEAN_TASK_QUEUE_CAPACITY: usize = 4_096;
 
+/// Upstream Apache Celeborn protocol version tracked by this release.
+pub const UPSTREAM_CELEBORN_VERSION: &str = "0.7.0";
+
+/// Formatted version string printed for `--version` / `-V`.
+pub const WORKER_VERSION: &str = concat!(
+    "celeborn-worker ",
+    env!("CARGO_PKG_VERSION"),
+    " (Apache Celeborn 0.7.0 compatible)"
+);
+
 /// Usage text matching `WorkerArguments.printUsageAndExit`.
 pub const WORKER_USAGE: &str = r#"Usage: Worker [options] <master>
 
@@ -94,7 +104,8 @@ Options:
   -p PORT, --port PORT     Port to listen on (default: random)
   --internal-port PORT     Port for internal communication (default: random)
   --properties-file FILE   Path to a custom Celeborn properties file.
-                           Default is conf/celeborn-defaults.conf."#;
+                           Default is conf/celeborn-defaults.conf.
+  -V, --version            Print version and compatible Apache Celeborn version."#;
 
 #[inline]
 fn current_time_millis() -> i64 {
@@ -160,6 +171,8 @@ pub enum WorkerArgumentsOutcome {
     Parsed(WorkerArguments),
     /// `--help` was requested; caller should print usage text and exit `0`.
     Help(&'static str),
+    /// `--version` / `-V` was requested; caller should print version text and exit `0`.
+    Version(&'static str),
 }
 
 /// Parsed command-line arguments for the Celeborn Worker binary.
@@ -203,6 +216,8 @@ impl WorkerArguments {
             let arg = raw_args[idx].as_str();
             if arg == "--help" {
                 return Ok(WorkerArgumentsOutcome::Help(WORKER_USAGE));
+            } else if arg == "--version" || arg == "-V" {
+                return Ok(WorkerArgumentsOutcome::Version(WORKER_VERSION));
             } else if arg == "--host" || arg == "-h" {
                 let value = raw_args.get(idx + 1).ok_or_else(|| {
                     WorkerArgumentsError::InvalidArgument(format!("Missing value for {arg}"))
