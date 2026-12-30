@@ -6,8 +6,8 @@
 //! - [`MetadataMetrics`]: read/write success/fail counter recording (`MetadataMetrics.java`)
 //! - [`DB`] and [`DBIterator`]: key-value store and seekable iterator traits (`DB.java`, `DBIterator.java`)
 //! - [`RedbStore`] and [`RedbIterator`]: pure-Rust `redb`-backed implementation with atomic MVCC
-//!   durability (`Durability::Immediate` for sync writes and expired-shuffle deletes,
-//!   `Durability::Eventual` for periodic non-sync writes), corruption recovery on open,
+//!   durability (`Durability::Immediate` with 2-phase commit for sync writes and 1-phase commit
+//!   for non-sync writes), corruption recovery on open,
 //!   reopen auto-recovery, and generation-checked iterators (`RocksDB.java`, `RocksDBIterator.java`,
 //!   `RocksDBProvider.java`, `LevelDBProvider.java`)
 //! - [`DBProvider`]: factory enforcing placement strictly under
@@ -39,7 +39,7 @@ use crate::proto::pb::PbFileInfoMap;
 use crate::proto::pb_serde::PbSerDeUtils;
 use parking_lot::RwLock;
 use prost::Message;
-use redb::{Database, Durability, ReadableTable, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use thiserror::Error;
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
@@ -695,8 +695,8 @@ impl DBIterator for RedbIterator {
 /// Pure-Rust `redb`-backed implementation of [`DB`].
 ///
 /// Guarantees:
-/// - Atomic MVCC commits (`Durability::Immediate` for `sync = true` and deletes,
-///   `Durability::Eventual` for `sync = false`, never `Durability::None`) so committed
+/// - Atomic MVCC commits (`Durability::Immediate`, with 2-phase commit when `sync = true`
+///   and 1-phase commit when `sync = false`, never `Durability::None`) so committed
 ///   metadata survives immediate `SIGKILL` without corruption or partial writes.
 /// - Schema compatibility via [`StoreVersion`] (major-version mismatch fails fast without
 ///   deleting existing state; minor-version differences are upgraded in place).
@@ -987,12 +987,15 @@ impl DB for RedbStore {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn durability_for_sync(sync: bool) -> Durability {
-    if sync {
-        Durability::Immediate
-    } else {
-        Durability::Eventual
-    }
+fn configure_write_durability(
+    write_txn: &mut redb::WriteTransaction,
+    sync: bool,
+) -> RecoveryDbResult<()> {
+    write_txn
+        .set_durability(Durability::Immediate)
+        .map_err(|e| RecoveryDbError::Storage(e.to_string()))?;
+    write_txn.set_two_phase_commit(sync);
+    Ok(())
 }
 
 fn reopen_redb(db_file: &Path) -> RecoveryDbResult<Database> {
@@ -1085,7 +1088,7 @@ fn ensure_table_initialized(db: &Database) -> RecoveryDbResult<()> {
     let mut write_txn = db
         .begin_write()
         .map_err(|e| RecoveryDbError::Storage(e.to_string()))?;
-    write_txn.set_durability(Durability::Immediate);
+    configure_write_durability(&mut write_txn, true)?;
     {
         let _table = write_txn
             .open_table(KV_TABLE)
@@ -1127,7 +1130,7 @@ fn write_kv_batch(db: &Database, entries: &[(&[u8], &[u8])], sync: bool) -> Reco
     let mut write_txn = db
         .begin_write()
         .map_err(|e| RecoveryDbError::Storage(e.to_string()))?;
-    write_txn.set_durability(durability_for_sync(sync));
+    configure_write_durability(&mut write_txn, sync)?;
     {
         let mut table = write_txn
             .open_table(KV_TABLE)
@@ -1148,7 +1151,7 @@ fn delete_kv_batch(db: &Database, keys: &[&[u8]], sync: bool) -> RecoveryDbResul
     let mut write_txn = db
         .begin_write()
         .map_err(|e| RecoveryDbError::Storage(e.to_string()))?;
-    write_txn.set_durability(durability_for_sync(sync));
+    configure_write_durability(&mut write_txn, sync)?;
     {
         let mut table = write_txn
             .open_table(KV_TABLE)

@@ -4,7 +4,7 @@ Thank you for your interest in contributing to `celeborn-worker-rs`.
 
 ## Prerequisites
 
-- **Rust** `>= 1.89` (2021 edition, with `rustfmt` and `clippy`)
+- **Rust** `>= 1.90` (2021 edition, with `rustfmt` and `clippy`)
 - **`protoc`** (Protocol Buffers compiler, required by `prost-build`)
 
 ## Engineering Standards
