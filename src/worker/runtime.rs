@@ -2990,6 +2990,26 @@ mod tests {
         }
     }
 
+    fn allocate_test_http_port() -> u16 {
+        // Draw from a non-ephemeral range (outside Linux 32768..60999 and macOS 49152..65535)
+        // using a process-unique atomic counter so parallel `:0` binds cannot steal the port
+        // between probing and `Worker::start()`.
+        static NEXT_HTTP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        let base = 18_000u16 + (std::process::id() % 1_000) as u16;
+        for _ in 0..128 {
+            let offset = NEXT_HTTP_PORT.fetch_add(1, Ordering::Relaxed) % 9_000;
+            let candidate = base.wrapping_add(offset);
+            match std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+                Ok(_listener) => return candidate,
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return next_synthetic_port();
+                }
+                Err(_) => continue,
+            }
+        }
+        next_synthetic_port()
+    }
+
     fn base_worker_conf(tmp: &TempDir, master_endpoints: &str) -> CelebornConf {
         let conf = CelebornConf::new();
         conf.set(entries::MASTER_ENDPOINTS.key(), master_endpoints)
@@ -3009,13 +3029,11 @@ mod tests {
         conf.set(entries::WORKER_REPLICATE_PORT.key(), "0").unwrap();
         conf.set(entries::WORKER_HTTP_HOST.key(), "127.0.0.1")
             .unwrap();
-        let free_http_port = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => listener.local_addr().unwrap().port(),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => next_synthetic_port(),
-            Err(err) => panic!("bind ephemeral HTTP probe port: {err:?}"),
-        };
-        conf.set(entries::WORKER_HTTP_PORT.key(), free_http_port.to_string())
-            .unwrap();
+        conf.set(
+            entries::WORKER_HTTP_PORT.key(),
+            allocate_test_http_port().to_string(),
+        )
+        .unwrap();
         conf
     }
 
