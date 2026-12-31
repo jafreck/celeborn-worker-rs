@@ -2268,7 +2268,7 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
             "default_trials": 1,
             "cleanup_settle_s": 0.25,
             "reduce_memory": _reduce_cfg(
-                io_mode, max_in_flight=32, conns=2, io_threads=2, partitions=2, mappers=2, reducers=2,
+                io_mode, num_clients=2, max_in_flight=32, conns=2, io_threads=2, partitions=2, mappers=2, reducers=2,
                 cold={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
                 warmup={"recordsPerMapperPerPartition": 16, "recordSize": 16384, "iterations": 1},
                 measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
@@ -2324,18 +2324,18 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
         }
 
     # Full suite: cold (unwarmed) pass + 12k-24.5k RPC C2 warmup + steady-state pass.
-    # reduce_memory total volume: cold (64 MiB) + 16 KiB warmup (256 MiB, 16,384 RPCs) + measure (320 MiB)
-    # = 640 MiB < 716 MiB (0.35 * 2 GiB), keeping 0 disk spill under the 120s heartbeat timeout.
-    # Scale scenarios use 2-3 lightweight client processes to saturate a 2-core worker without saturating the host.
+    # reduce_memory total volume across 3 clients: cold (48 MiB) + 16 KiB warmup (192 MiB, 12,288 RPCs)
+    # + measure (384 MiB) = 624 MiB < 716 MiB (0.35 * 2 GiB), keeping 0 disk spill until post-measure expiry.
+    # Multi-client scenarios use 2-3 lightweight client processes to saturate a 2-core worker without saturating the host.
     return {
         "cold_start_runs": 7,
         "default_trials": 3,
         "cleanup_settle_s": 1.0,
         "reduce_memory": _reduce_cfg(
-            io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=8, mappers=8, reducers=8,
-            cold={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 1},
-            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 16384, "iterations": 4},
-            measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 5},
+            io_mode, num_clients=3, max_in_flight=64, conns=4, io_threads=2, partitions=8, mappers=4, reducers=4,
+            cold={"recordsPerMapperPerPartition": 8, "recordSize": 65536, "iterations": 1},
+            warmup={"recordsPerMapperPerPartition": 32, "recordSize": 16384, "iterations": 4},
+            measure={"recordsPerMapperPerPartition": 16, "recordSize": 65536, "iterations": 4},
         ),
         "reduce_disk": _reduce_cfg(
             io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=16, mappers=8, reducers=8,
@@ -2380,13 +2380,13 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
             warmup={"recordsPerMapperPerPartition": 32, "recordSize": 16384, "iterations": 3},
             measure={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 3},
         ),
-        # 2 client procs overlapping push(shuffle N) + 2x fetch(shuffle N-1) simultaneously (1 GiB push + 2 GiB fetch)
+        # 3 client procs overlapping push(shuffle N) + 2x fetch(shuffle N-1) simultaneously (1.125 GiB push + 2.25 GiB fetch)
         "mixed_rw": _reduce_cfg(
-            io_mode, mode="mixed_rw", num_clients=2, max_in_flight=64, conns=4, io_threads=2,
+            io_mode, mode="mixed_rw", num_clients=3, max_in_flight=64, conns=4, io_threads=2,
             partitions=16, mappers=4, reducers=4,
             cold={"recordsPerMapperPerPartition": 32, "recordSize": 32768, "iterations": 1, "fetchRepeats": 2},
             warmup={"recordsPerMapperPerPartition": 32, "recordSize": 32768, "iterations": 2, "fetchRepeats": 1},
-            measure={"recordsPerMapperPerPartition": 64, "recordSize": 32768, "iterations": 4, "fetchRepeats": 2},
+            measure={"recordsPerMapperPerPartition": 64, "recordSize": 32768, "iterations": 3, "fetchRepeats": 2},
         ),
     }
 
