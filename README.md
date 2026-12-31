@@ -16,12 +16,12 @@ A 100% safe-Rust drop-in replacement for the **[Apache Celeborn](https://github.
 
 ## Quickstart
 
-Requires Rust `>= 1.95`.
-
-Install from crates.io (once published) or build the release binary from source:
+Requires Rust `>= 1.95` when building from source, or grab a prebuilt binary (including static Linux `musl` builds) from [GitHub Releases](https://github.com/jafreck/celeborn-worker-rs/releases) or the container image from GHCR:
 
 ```sh
 cargo install celeborn-worker-rs --locked
+# or run the multi-arch container image (linux/amd64, linux/arm64):
+docker run --rm ghcr.io/jafreck/celeborn-worker-rs:latest --version
 # or build from source:
 cargo build --release --locked --bin celeborn-worker
 ```
