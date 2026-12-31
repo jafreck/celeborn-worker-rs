@@ -9,9 +9,15 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-ENV RUSTFLAGS="-C target-feature=+crt-static"
-RUN cargo build --release --locked --bin celeborn-worker \
-    && strip target/release/celeborn-worker
+# Scope crt-static strictly to the target triple via --target so host proc-macros
+# remain dynamically linkable on musl hosts.
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static"
+
+RUN TARGET="$(uname -m)-unknown-linux-musl" \
+    && cargo build --release --locked --target "${TARGET}" --bin celeborn-worker \
+    && strip "target/${TARGET}/release/celeborn-worker" \
+    && cp "target/${TARGET}/release/celeborn-worker" /usr/local/bin/celeborn-worker
 
 FROM gcr.io/distroless/static-debian12:nonroot AS runtime
 
@@ -22,7 +28,7 @@ LABEL org.opencontainers.image.title="celeborn-worker-rs" \
 
 WORKDIR /opt/celeborn
 
-COPY --from=builder /src/target/release/celeborn-worker /usr/local/bin/celeborn-worker
+COPY --from=builder /usr/local/bin/celeborn-worker /usr/local/bin/celeborn-worker
 COPY LICENSE NOTICE /usr/share/doc/celeborn-worker/
 
 EXPOSE 9096
