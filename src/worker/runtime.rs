@@ -3262,6 +3262,12 @@ mod tests {
                 "hdfs://127.0.0.1:9000/celeborn-test",
             )
             .unwrap();
+        hdfs_conf
+            .set("celeborn.hadoop.dfs.client.failover.max.attempts", "0")
+            .unwrap();
+        hdfs_conf
+            .set("celeborn.hadoop.dfs.client.failover.sleep.base.millis", "1")
+            .unwrap();
         let hdfs_args = WorkerArguments::with_host_and_ports("127.0.0.1", 0, 0).unwrap();
         let Some(hdfs_worker) = try_create_worker(
             hdfs_conf,

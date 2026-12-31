@@ -6517,6 +6517,10 @@ mod tests {
             "hdfs://127.0.0.1:9000/celeborn",
         )
         .unwrap();
+        conf.set("celeborn.hadoop.dfs.client.failover.max.attempts", "0")
+            .unwrap();
+        conf.set("celeborn.hadoop.dfs.client.failover.sleep.base.millis", "1")
+            .unwrap();
         conf.set("celeborn.worker.monitor.disk.enabled", "false")
             .unwrap();
 
