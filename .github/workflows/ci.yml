@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -37,12 +38,8 @@ jobs:
         run: cargo check --all-targets --locked
 
   check:
-    name: Check & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Check & Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -54,10 +51,24 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Docs
-        if: matrix.os == 'ubuntu-latest'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --locked
+
+  check-macos:
+    name: Check & Test (macos-latest)
+    runs-on: macos-latest
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-macos')
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
 
   audit:
     name: Supply Chain Audit
