@@ -89,3 +89,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Verify crate package
         run: cargo package --locked
+
+  musl-and-docker:
+    name: Static Musl & Docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
+      - name: Build & verify static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl --bin celeborn-worker
+          file target/x86_64-unknown-linux-musl/release/celeborn-worker
+          file target/x86_64-unknown-linux-musl/release/celeborn-worker | grep -qE "statically linked|static-pie linked"
+          target/x86_64-unknown-linux-musl/release/celeborn-worker --version
+      - uses: docker/setup-buildx-action@v3
+      - name: Build & smoke-test Dockerfile
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: celeborn-worker-rs:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify container image
+        run: docker run --rm celeborn-worker-rs:ci --version
