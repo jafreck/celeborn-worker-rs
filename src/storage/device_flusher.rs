@@ -1734,6 +1734,12 @@ impl FlushBuffer {
         &self.components
     }
 
+    /// Consumes this [`FlushBuffer`] and returns its underlying [`Bytes`] components without cloning.
+    #[inline]
+    pub fn into_components(self) -> Vec<Bytes> {
+        self.components
+    }
+
     /// Releases all component references while retaining the outer `Vec` capacity for buffer pooling.
     #[inline]
     pub fn clear(&mut self) {

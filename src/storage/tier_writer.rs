@@ -2528,8 +2528,7 @@ impl MemoryTierWriter {
         let mut slot = self.core.flush_lock.lock();
         if let Some(buf) = slot.take() {
             self.buffered_bytes.store(0, Ordering::Release);
-            let mut composite = CompositeBuffer::from_components(buf.components().iter().cloned());
-            composite.consolidate();
+            let composite = CompositeBuffer::from_components(buf.into_components());
             self.memory_file_info.set_buffer(composite);
         }
     }
@@ -2638,9 +2637,7 @@ impl TierWriter for MemoryTierWriter {
                     }
                 }
                 if from_memory_file_info {
-                    let mut composite =
-                        CompositeBuffer::from_components(reclaimed.components().iter().cloned());
-                    composite.consolidate();
+                    let composite = CompositeBuffer::from_components(reclaimed.into_components());
                     self.memory_file_info.set_buffer(composite);
                 } else {
                     self.buffered_bytes
@@ -6837,7 +6834,7 @@ mod tests {
 
         let mem_info = w1.get_memory_file_info().unwrap();
         let buf = mem_info.buffer().unwrap();
-        assert_eq!(buf.num_components(), 1);
+        assert_eq!(buf.num_components(), 2);
         assert_eq!(buf.to_bytes().as_ref(), b"hello memory");
         let si = w1.get_storage_info().unwrap();
         assert_eq!(si.storage_type, StorageType::Memory);
