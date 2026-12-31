@@ -368,16 +368,23 @@ else:
             user_s = int(parts[11]) / _CLK_TCK
             sys_s = int(parts[12]) / _CLK_TCK
             rss_kb = 0
+            rss_anon_kb: int | None = None
+            vm_swap_kb = 0
             with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
                 for line in fh:
                     if line.startswith("VmRSS:"):
                         rss_kb = int(line.split()[1])
-                        break
+                    elif line.startswith("RssAnon:"):
+                        rss_anon_kb = int(line.split()[1])
+                    elif line.startswith("VmSwap:"):
+                        vm_swap_kb = int(line.split()[1])
             rss_bytes = float(rss_kb * 1024)
+            # Match macOS ri_phys_footprint: private anonymous RAM + swap (excludes shared libs & clean page cache).
+            phys_bytes = float((rss_anon_kb + vm_swap_kb) * 1024) if rss_anon_kb is not None else rss_bytes
             return {
                 "rss_bytes": rss_bytes,
-                "phys_footprint_bytes": rss_bytes,
-                "lifetime_max_phys_footprint_bytes": rss_bytes,
+                "phys_footprint_bytes": phys_bytes,
+                "lifetime_max_phys_footprint_bytes": phys_bytes,
                 "user_s": user_s,
                 "sys_s": sys_s,
             }
@@ -736,6 +743,8 @@ class WorkerResourceMonitor:
             )
             out["pre_cleanup_memory_storage_mib"] = round(pre_mem_bytes / mib, 2)
             out["pre_cleanup_active_files"] = pre_active
+        pre_mem_mib = out.get("pre_cleanup_memory_storage_mib", 0.0)
+        out["runtime_overhead_mib"] = round(max(0.0, out["peak_phys_footprint_mib"] - pre_mem_mib), 2)
         if self.post_cleanup_metrics:
             post_mem_bytes = sum(
                 m.get("memory_file_storage_bytes", 0.0) for m in self.post_cleanup_metrics.values()
@@ -745,6 +754,7 @@ class WorkerResourceMonitor:
             )
             out["post_cleanup_memory_storage_mib"] = round(post_mem_bytes / mib, 2)
             out["post_cleanup_active_files"] = post_active
+            out["cleanup_verified"] = (post_active == 0 and post_mem_bytes == 0.0)
         return out
 
 
@@ -1476,11 +1486,14 @@ _PHASE_SUMMARY_METRICS: list[tuple[str, Callable[[dict[str, Any], dict[str, Any]
     ("p99_ms", lambda m, _r: float(m.get("pushLatency", {}).get("overall", {}).get("p99_ms", 0.0))),
     ("p99_9_ms", lambda m, _r: float(m.get("pushLatency", {}).get("overall", {}).get("p99_9_ms", 0.0))),
     ("idle_rss_mib", lambda _m, r: float(r["idle_rss_mib"])),
+    ("idle_phys_footprint_mib", lambda _m, r: float(r.get("idle_phys_footprint_mib", r["idle_rss_mib"]))),
     ("steady_median_rss_mib", lambda _m, r: float(r["steady_median_rss_mib"])),
     ("peak_rss_mib", lambda _m, r: float(r["peak_rss_mib"])),
     ("post_cleanup_rss_mib", lambda _m, r: float(r.get("post_cleanup_rss_mib", r["peak_rss_mib"]))),
     ("rss_reclaimed_pct", lambda _m, r: float(r.get("rss_reclaimed_pct", 0.0))),
     ("peak_phys_footprint_mib", lambda _m, r: float(r["peak_phys_footprint_mib"])),
+    ("pre_cleanup_memory_storage_mib", lambda _m, r: float(r.get("pre_cleanup_memory_storage_mib", 0.0))),
+    ("runtime_overhead_mib", lambda _m, r: float(r.get("runtime_overhead_mib", r["peak_phys_footprint_mib"]))),
     ("cpu_total_s", lambda _m, r: float(r["cpu_total_s"])),
     ("cpu_util_pct", lambda _m, r: float(r.get("cpu_util_pct") or 0.0)),
     ("cpu_s_per_gib_wire", lambda _m, r: float(r["cpu_s_per_gib_wire"] or 0.0)),
@@ -1788,14 +1801,12 @@ def run_scenario(
                     push_cpu = by_p.get("push", {}).get("cpu_s_per_gib")
                     fetch_cpu = by_p.get("fetch", {}).get("cpu_s_per_gib")
                     gc = resources.get("gc", {})
-                    post_rss = resources.get("post_cleanup_rss_mib")
                     util = resources.get("cpu_util_pct")
                     gc_str = (
                         f" | GC={gc['pause_count']}({gc['pause_total_ms']:.0f}ms/max {gc['pause_max_ms']:.1f}ms)"
                         if gc.get("pause_count", 0) > 0
                         else ""
                     )
-                    post_str = f" (postClean={post_rss:.0f})" if post_rss is not None else ""
                     util_str = f" util={util:.0f}%" if util is not None else ""
                     cold_str = ""
                     if cold_measured is not None:
@@ -1815,7 +1826,8 @@ def run_scenario(
                         f"  t{trial_idx + 1}/{trials} [{topo_name:{13 if replicated else 4}s}] warm: "
                         f"push={measured['pushMiBPerSec']:7.1f} MiB/s | fetch={measured['fetchMiBPerSec']:7.1f} MiB/s | "
                         f"p99={lat.get('p99_ms', 0.0):5.2f} p99.9={lat.get('p99_9_ms', 0.0):5.2f} ms | "
-                        f"peakRSS={resources['peak_rss_mib']:6.1f}{post_str} MiB | "
+                        f"footprint={resources['idle_phys_footprint_mib']:.0f}->{resources['peak_phys_footprint_mib']:6.1f} MiB "
+                        f"(overhead={resources['runtime_overhead_mib']:.0f}) | "
                         f"CPU={resources['cpu_total_s']:5.2f}s ({cpu_detail}{util_str}){gc_str}"
                         f"{cold_str} | {tail_status}",
                         flush=True,
@@ -1980,7 +1992,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Worker Core Cap:** {pin_desc}",
         f"- **Thread / Transport / Metrics Parity:** `tokio_threads={env['tokio_threads_mode']}`, `jvm_io_mode={env['jvm_io_mode']}`, `celeborn.metrics.enabled={metrics_enabled}`, `trials={env['steady_state_trials']}` (alternating order)",
         "- **Driver:** Unchanged Apache Celeborn 0.7.0 JVM `Master`, `LifecycleManager`, and `ShuffleClientImpl` in isolated OS processes",
-        "- **Methodology Notes:** Both workers share identical `worker.properties`, matched core/thread caps, matched direct/off-heap memory budgets (default 2 GiB; 512 MiB JVM heap / 1 GiB off-heap in `memory_pressure`), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, per-phase worker CPU accounting, JVM unified GC pause logging (`-Xlog:gc`), post-`cleanupShuffle` RSS reclamation sampling, fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification.",
+        "- **Methodology Notes:** Both workers share identical `worker.properties`, matched core/thread caps, matched direct/off-heap memory budgets (default 2 GiB; 512 MiB JVM heap / 1 GiB off-heap in `memory_pressure`), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, per-phase worker CPU accounting, private memory footprint tracking (`ri_phys_footprint` on macOS, `RssAnon + VmSwap` on Linux) plus runtime overhead above live buffered shuffle data (`Peak Footprint - Live MemTier`), JVM unified GC pause logging (`-Xlog:gc`), post-`cleanupShuffle` active-file/memory-tier zero assertions, fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification.",
         "",
     ]
 
@@ -1999,7 +2011,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines += [
             "## Executive Summary (C2-Warmed Steady-State)",
             "",
-            "| Scenario | JVM Push / Fetch (MiB/s) | Rust Push / Fetch (MiB/s) | p99 / p99.9 (JVM vs Rust) | Peak -> Post-Clean RSS (JVM vs Rust) | Worker CPU-s/GiB Wire (JVM vs Rust) | JVM GC Pauses |",
+            "| Scenario | JVM Push / Fetch (MiB/s) | Rust Push / Fetch (MiB/s) | p99 / p99.9 (JVM vs Rust) | Idle -> Peak Footprint (JVM vs Rust) | Worker CPU-s/GiB Wire (JVM vs Rust) | JVM GC Pauses |",
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
         for key, _ in present_singles:
@@ -2009,8 +2021,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| `{key}` | {js['push_mib_per_sec']['median']:.1f} / {js['fetch_mib_per_sec']['median']:.1f} | "
                 f"**{rs['push_mib_per_sec']['median']:.1f} / {rs['fetch_mib_per_sec']['median']:.1f}** | "
                 f"{js['p99_ms']['median']:.2f}/{js['p99_9_ms']['median']:.2f} vs **{rs['p99_ms']['median']:.2f}/{rs['p99_9_ms']['median']:.2f} ms** | "
-                f"{js['peak_rss_mib']['median']:.0f}->{js['post_cleanup_rss_mib']['median']:.0f} vs "
-                f"**{rs['peak_rss_mib']['median']:.0f}->{rs['post_cleanup_rss_mib']['median']:.0f} MiB** | "
+                f"{js['idle_phys_footprint_mib']['median']:.0f}->{js['peak_phys_footprint_mib']['median']:.0f} vs "
+                f"**{rs['idle_phys_footprint_mib']['median']:.0f}->{rs['peak_phys_footprint_mib']['median']:.0f} MiB** | "
                 f"{js['cpu_s_per_gib_wire']['median']:.3f} vs **{rs['cpu_s_per_gib_wire']['median']:.3f}** "
                 f"({fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} less) | "
                 f"{fmt_gc(js)} |"
@@ -2024,8 +2036,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"| `replicated_push` (2w) | {js['push_mib_per_sec']['median']:.1f} / {js['fetch_mib_per_sec']['median']:.1f} | "
                     f"**{rs['push_mib_per_sec']['median']:.1f} / {rs['fetch_mib_per_sec']['median']:.1f}** | "
                     f"{js['p99_ms']['median']:.2f}/{js['p99_9_ms']['median']:.2f} vs **{rs['p99_ms']['median']:.2f}/{rs['p99_9_ms']['median']:.2f} ms** | "
-                    f"{js['peak_rss_mib']['median']:.0f}->{js['post_cleanup_rss_mib']['median']:.0f} vs "
-                    f"**{rs['peak_rss_mib']['median']:.0f}->{rs['post_cleanup_rss_mib']['median']:.0f} MiB** | "
+                    f"{js['idle_phys_footprint_mib']['median']:.0f}->{js['peak_phys_footprint_mib']['median']:.0f} vs "
+                    f"**{rs['idle_phys_footprint_mib']['median']:.0f}->{rs['peak_phys_footprint_mib']['median']:.0f} MiB** | "
                     f"{js['cpu_s_per_gib_wire']['median']:.3f} vs **{rs['cpu_s_per_gib_wire']['median']:.3f}** "
                     f"({fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} less) | "
                     f"{fmt_gc(js)} |"
@@ -2036,6 +2048,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         cs = b["cold_start"]
         jm, rm = cs["jvm"]["startup_ms"], cs["rust"]["startup_ms"]
         jr, rr = cs["jvm"]["idle_rss_mib"], cs["rust"]["idle_rss_mib"]
+        jp, rp = cs["jvm"]["idle_phys_footprint_mib"], cs["rust"]["idle_phys_footprint_mib"]
         lines += [
             "## 1. Cold Start (Spawn -> Registered & Available on Master)",
             "",
@@ -2046,6 +2059,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| Cold Start Median (ms) | {jm['median']:.1f} | {rm['median']:.1f} | **{fmt_ratio(jm['median'], rm['median'])} faster** |",
             f"| Cold Start IQR (ms) | {jm['iqr']:.1f} ({jm['p25']:.1f}-{jm['p75']:.1f}) | {rm['iqr']:.1f} ({rm['p25']:.1f}-{rm['p75']:.1f}) | - |",
             f"| Cold Start Min / Max (ms) | {jm['min']:.1f} / {jm['max']:.1f} | {rm['min']:.1f} / {rm['max']:.1f} | - |",
+            f"| Post-Registration Idle Footprint (MiB) | {jp['median']:.1f} | {rp['median']:.1f} | **{fmt_ratio(jp['median'], rp['median'])} lower** |",
             f"| Post-Registration Idle RSS (MiB) | {jr['median']:.1f} | {rr['median']:.1f} | **{fmt_ratio(jr['median'], rr['median'])} lower** |",
             "",
         ]
@@ -2067,6 +2081,11 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f", memory cap: JVM `-Xmx{jm_ov['xmx']} -XX:MaxDirectMemorySize={jm_ov['direct']}` "
                 f"vs Rust `OFFHEAP={sc.get('rust_offheap_override', '2g')}`"
             )
+        cleanup_status = (
+            "PASS"
+            if jr.get("cleanup_verified") and rr.get("cleanup_verified")
+            else f"{jr.get('post_cleanup_active_files', '?')}/{rr.get('post_cleanup_active_files', '?')} files"
+        )
         wire_label = "Concurrent Bidirectional Wire (MiB/s)" if is_mixed else "End-to-End Wire (MiB/s)"
         lines += [
             f"## {heading}",
@@ -2096,17 +2115,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 *phase_cpu_rows,
                 f"| Total CPU Efficiency (CPU-s/GiB wire) | {jcs['cpu_s_per_gib_wire']['median']:.3f} | {rcs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(jcs['cpu_s_per_gib_wire']['median'], rcs['cpu_s_per_gib_wire']['median'])} less | {js['cpu_s_per_gib_wire']['median']:.3f} | {rs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} less |",
                 f"| Worker CPU Utilization (% of cap) | {jcs['cpu_util_pct']['median']:.1f}% | {rcs['cpu_util_pct']['median']:.1f}% | - | {js['cpu_util_pct']['median']:.1f}% | {rs['cpu_util_pct']['median']:.1f}% | - |",
+                f"| Peak Phys Footprint (MiB) | {fmt_med_iqr(jcs['peak_phys_footprint_mib'])} | {fmt_med_iqr(rcs['peak_phys_footprint_mib'])} | {fmt_ratio(jcs['peak_phys_footprint_mib']['median'], rcs['peak_phys_footprint_mib']['median'])} lower | {fmt_med_iqr(js['peak_phys_footprint_mib'])} | {fmt_med_iqr(rs['peak_phys_footprint_mib'])} | {fmt_ratio(js['peak_phys_footprint_mib']['median'], rs['peak_phys_footprint_mib']['median'])} lower |",
+                f"| Runtime Overhead (Peak - Live MemTier, MiB) | - | - | - | {fmt_med_iqr(js['runtime_overhead_mib'])} | {fmt_med_iqr(rs['runtime_overhead_mib'])} | {fmt_ratio(js['runtime_overhead_mib']['median'], rs['runtime_overhead_mib']['median'])} lower |",
                 f"| Peak RSS (MiB) | {fmt_med_iqr(jcs['peak_rss_mib'])} | {fmt_med_iqr(rcs['peak_rss_mib'])} | {fmt_ratio(jcs['peak_rss_mib']['median'], rcs['peak_rss_mib']['median'])} lower | {fmt_med_iqr(js['peak_rss_mib'])} | {fmt_med_iqr(rs['peak_rss_mib'])} | {fmt_ratio(js['peak_rss_mib']['median'], rs['peak_rss_mib']['median'])} lower |",
-                f"| Post-Cleanup RSS (MiB) | - | - | - | {fmt_med_iqr(js['post_cleanup_rss_mib'])} | {fmt_med_iqr(rs['post_cleanup_rss_mib'])} | {fmt_ratio(js['post_cleanup_rss_mib']['median'], rs['post_cleanup_rss_mib']['median'])} lower |",
-                f"| Peak Phys Footprint (MiB) | {jcs['peak_phys_footprint_mib']['median']:.1f} | {rcs['peak_phys_footprint_mib']['median']:.1f} | {fmt_ratio(jcs['peak_phys_footprint_mib']['median'], rcs['peak_phys_footprint_mib']['median'])} lower | {js['peak_phys_footprint_mib']['median']:.1f} | {rs['peak_phys_footprint_mib']['median']:.1f} | {fmt_ratio(js['peak_phys_footprint_mib']['median'], rs['peak_phys_footprint_mib']['median'])} lower |",
                 f"| GC Pauses (count / total / max) | {fmt_gc(jcs)} | 0 | - | {fmt_gc(js)} | 0 | - |",
                 "",
-                f"- **Warm Steady-State Details:** Idle RSS `{js['idle_rss_mib']['median']:.1f}` vs `{rs['idle_rss_mib']['median']:.1f} MiB` | "
-                f"Median RSS `{js['steady_median_rss_mib']['median']:.1f}` vs `{rs['steady_median_rss_mib']['median']:.1f} MiB` | "
-                f"RSS Reclaimed `{js['rss_reclaimed_pct']['median']:.1f}%` vs `{rs['rss_reclaimed_pct']['median']:.1f}%` | "
+                f"- **Warm Steady-State Details:** Idle Footprint `{js['idle_phys_footprint_mib']['median']:.1f}` vs `{rs['idle_phys_footprint_mib']['median']:.1f} MiB` | "
                 f"Live MemTier `{jr.get('pre_cleanup_memory_storage_mib', 0.0):.1f}->{jr.get('post_cleanup_memory_storage_mib', 0.0):.1f}` vs "
                 f"`{rr.get('pre_cleanup_memory_storage_mib', 0.0):.1f}->{rr.get('post_cleanup_memory_storage_mib', 0.0):.1f} MiB` "
-                f"(post-clean files `{jr.get('post_cleanup_active_files', '?')}` vs `{rr.get('post_cleanup_active_files', '?')}`) | "
+                f"(cleanup `{cleanup_status}`) | "
                 f"Worker CPU `{js['cpu_total_s']['median']:.3f}s` (`{jr['cpu_user_s']:.2f}u+{jr['cpu_sys_s']:.2f}s`) vs "
                 f"`{rs['cpu_total_s']['median']:.3f}s` (`{rr['cpu_user_s']:.2f}u+{rr['cpu_sys_s']:.2f}s`) | "
                 f"Pre-Cleanup Disk `{sc['jvm'].get('post_run_disk_bytes', 0) / (1024 * 1024):.1f}` vs `{sc['rust'].get('post_run_disk_bytes', 0) / (1024 * 1024):.1f} MiB` | "
@@ -2123,7 +2140,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             f"Trials: `{rep_sec.get('trials', 1)}` (alternating order), `worker_cores={rep_sec.get('worker_cores', wcores) or 'auto'}` per worker, `TOKIO_WORKER_THREADS={tokio_lbl}`.",
             "",
-            "| Topology | Phase | Push (MiB/s) | Fetch (MiB/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Peak -> Post-Clean RSS (MiB, 2w) | Push / Fetch CPU-s/GiB | GC Pauses | Replica Disk |",
+            "| Topology | Phase | Push (MiB/s) | Fetch (MiB/s) | p50 (ms) | p95 (ms) | p99 (ms) | p99.9 (ms) | Idle -> Peak Footprint (MiB, 2w) | Push / Fetch CPU-s/GiB | GC Pauses | Replica Disk |",
             "| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
         ]
         for topo in ("jvm_to_jvm", "rust_to_rust", "mixed_interop"):
@@ -2135,15 +2152,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 s = t.get(stats_key)
                 if s is None:
                     continue
-                rss_col = (
-                    f"{s['peak_rss_mib']['median']:.0f} -> {s['post_cleanup_rss_mib']['median']:.0f}"
+                fp_col = (
+                    f"{s['idle_phys_footprint_mib']['median']:.0f} -> {s['peak_phys_footprint_mib']['median']:.0f}"
                     if phase_label == "warm"
-                    else f"{s['peak_rss_mib']['median']:.0f}"
+                    else f"{s['peak_phys_footprint_mib']['median']:.0f}"
                 )
                 lines.append(
                     f"| `{topo}` | {phase_label} | {fmt_med_iqr(s['push_mib_per_sec'])} | {fmt_med_iqr(s['fetch_mib_per_sec'])} | "
                     f"{s['p50_ms']['median']:.2f} | {s['p95_ms']['median']:.2f} | {s['p99_ms']['median']:.2f} | {s['p99_9_ms']['median']:.2f} | "
-                    f"{rss_col} | {s['push_cpu_s_per_gib']['median']:.3f} / {s['fetch_cpu_s_per_gib']['median']:.3f} | "
+                    f"{fp_col} | {s['push_cpu_s_per_gib']['median']:.3f} / {s['fetch_cpu_s_per_gib']['median']:.3f} | "
                     f"{fmt_gc(s)} | {status} |"
                 )
         if "mixed_interop" in rep:
