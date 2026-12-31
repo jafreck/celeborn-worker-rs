@@ -61,50 +61,57 @@ This crate was autonomously migrated from upstream Java/Scala [apache/celeborn](
 
 ## Benchmarks
 
-Side-by-side benchmarks ([`benchmarks/`](benchmarks/README.md)) compare `celeborn-worker-rs --release` against the pinned **Apache Celeborn 0.7.0** JVM Worker through the same unchanged JVM Master and `ShuffleClientImpl` on an Apple M2 Max (12 cores, 64 GiB RAM, macOS arm64, OpenJDK 21, `rustc 1.100.1`). Both workers use identical production defaults, matched worker thread counts, 3 interleaved trials (median reported), external OS worker-only RSS/CPU accounting, and 100% per-record CRC32 verification.
+<!-- BENCHMARKS:START -->
+Side-by-side benchmarks ([`benchmarks/`](benchmarks/README.md)) compare `celeborn-worker-rs --release` (`8f55dcf`) against the pinned **Apache Celeborn 0.7.0** JVM Worker through the same unchanged JVM Master and `ShuffleClientImpl` on an Apple M2 Max (12 cores, 64 GiB RAM, `macOS 26.7.3 (25G342)`, OpenJDK `21.0.13.1`, `rustc 1.100.1`). Both workers use identical `worker.properties`, matched **2-thread / `-XX:ActiveProcessorCount=2` cap**, 3 interleaved trials (median reported), external OS private footprint & worker-only CPU accounting, JVM `-Xlog:gc` pause tracking, and 100% per-record CRC32 verification.
 
 ### Startup & Idle Footprint
 
 | Metric | JVM Worker (0.7.0) | Rust Worker (`--release`) | Improvement |
 | --- | ---: | ---: | ---: |
-| **Cold Start** (spawn to registered) | 1,839.6 ms | **55.2 ms** | **33.3x faster** |
-| **Idle RSS** (post-registration) | 313.6 MiB | **20.0 MiB** | **15.7x lower** |
+| **Cold Start** (spawn to registered) | 1,682.5 ms | **47.8 ms** | **35.19x faster** |
+| **Idle Private Footprint** (post-registration) | 246.8 MiB | **8.6 MiB** | **28.59x lower** |
+| **Idle RSS** (post-registration) | 269.0 MiB | **20.1 MiB** | **13.41x lower** |
 
 ### C2-Warmed Steady-State
 
-| Scenario | JVM Push / Fetch (MiB/s) | Rust Push / Fetch (MiB/s) | p99 Latency (JVM vs Rust) | Peak RSS (JVM vs Rust) | Worker CPU Push / Fetch (s/GiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `reduce_memory` (640 MiB, 0 spill) | 875.0 / 785.2 | **881.6 / 835.7** | 18.75 vs **18.43 ms** | 1,336 vs **803 MiB** | `0.86 / 0.98` vs **`0.63 / 0.48`** |
-| `reduce_disk` (6 GiB wire) | 648.0 / 3,228.6 | **661.0 / 3,518.1** | 14.74 vs **12.05 ms** | 879 vs **425 MiB** | `1.24 / 0.30` vs **`1.13 / 0.21`** |
-| `reduce_merged` (3 GiB wire) | 612.6 / 2,091.5 | **623.5 / 2,408.9** | 25.03 vs **18.77 ms** | 737 vs **217 MiB** | `1.74 / 0.35` vs **`1.39 / 0.27`** |
-| `map_partition` (1.5 GiB wire) | 2,582.5 / 3,316.8 | **2,610.5 / 5,357.7** | **1.53** vs 1.67 ms | 923 vs **584 MiB** | `1.14 / 1.42` vs **`0.83 / 0.70`** |
-| `replicated_push` (2 workers, 4 GiB) | **1,191.4** / 540.5 | 1,189.9 / **825.3** | 38.20 vs **26.55 ms** | 2,543 vs **2,013 MiB** | `1.44 / 1.48` vs **`0.98 / 1.04`** |
-| `mixed_interop` (`JVM ↔ Rust`) | — | 1,188.7 / 651.8 | 31.32 / 39.83 ms | 2,191 MiB (2 workers) | `1.30 / 1.19` |
+| Scenario | JVM Push / Fetch (MiB/s) | Rust Push / Fetch (MiB/s) | p99 Latency (JVM vs Rust) | Idle → Peak Footprint (JVM vs Rust) | Worker CPU (s/GiB) | JVM GC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `reduce_memory` (3c, 0 spill) | **1,974.1** / **3,476.8** | 1,956.0 / 3,212.6 | 30.78 vs **26.23** ms | 244→1,336 vs **8→858 MiB** | 0.99 vs **0.31** | 0 |
+| `reduce_disk` (6 GiB wire) | 638.8 / 4,429.4 | **765.6** / **4,644.8** | 10.21 vs **9.50** ms | 246→665 vs **9→150 MiB** | 0.60 vs **0.48** | 0 |
+| `map_partition` (credit stream) | 2,611.2 / 2,699.6 | **3,057.3** / **5,397.5** | 1.59 vs **1.54** ms | 243→723 vs **9→181 MiB** | 1.64 vs **0.70** | 4 (29.0ms / max 7.5ms) |
+| `high_fanout` (3c, 384 parts) | 889.0 / 2,399.4 | **897.8** / **3,416.0** | 31.35 vs **21.42** ms | 248→702 vs **8→218 MiB** | 1.69 vs **0.82** | 1 (13.5ms / max 13.5ms) |
+| `memory_pressure` (512m/1g evict) | 645.8 / 2,301.4 | **669.1** / **3,174.6** | 9.48 vs **9.27** ms | 243→724 vs **9→516 MiB** | 0.67 vs **0.49** | 1 (8.8ms / max 8.8ms) |
+| `mixed_rw` (3c push + 3x fetch) | **628.9** / **1,886.6** | 628.6 / 1,885.8 | 22.02 vs **10.55** ms | 248→467 vs **8→100 MiB** | 0.88 vs **0.41** | 0 |
+| `replicated_push` (2 workers) | 1,140.4 / 3,332.3 | **1,176.9** / **3,812.9** | 27.14 vs **25.81** ms | 490→1,525 vs **17→1,078 MiB** | 1.33 vs **0.59** | 0 |
+| `mixed_interop` (`JVM ↔ Rust`) | — | 1,140.2 / 1,972.5 | 23.55 / 18.78 ms | 259→1,537 MiB (2w) | 0.95 | 0 |
 
 <details>
 <summary>Unwarmed worker (cold traffic) results and methodology notes</summary>
 
-With a pre-warmed client hitting a freshly spawned worker before C2 JIT tier-up:
+With pre-warmed client(s) hitting a freshly spawned worker before C2 JIT tier-up:
 
-| Scenario | JVM Cold Push / Fetch (MiB/s) | Rust Cold Push / Fetch (MiB/s) | Cold p99 (JVM vs Rust) | Cold Peak RSS (JVM vs Rust) | Cold CPU Push / Fetch (s/GiB) |
+| Scenario | JVM Cold Push / Fetch (MiB/s) | Rust Cold Push / Fetch (MiB/s) | Cold p99 (JVM vs Rust) | Cold Peak Footprint (JVM vs Rust) | Cold CPU (s/GiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `reduce_memory` | 780.1 / 759.0 | **884.8 / 876.3** | 38.04 vs **14.96 ms** | 477 vs **175 MiB** | `5.71 / 2.99` vs **`0.51 / 0.49`** |
-| `reduce_disk` | **695.9** / 3,242.8 | 652.5 / **3,678.2** | 37.17 vs **16.25 ms** | 429 vs **63 MiB** | `4.48 / 0.88` vs **`0.94 / 0.21`** |
-| `reduce_merged` | 553.3 / 1,121.0 | **638.2 / 1,621.4** | 68.72 vs **25.20 ms** | 488 vs **86 MiB** | `7.63 / 1.53` vs **`1.19 / 0.28`** |
-| `map_partition` | 982.4 / 1,529.3 | **2,305.8 / 4,548.1** | 6.00 vs **1.83 ms** | 700 vs **409 MiB** | `5.39 / 4.51` vs **`0.87 / 0.80`** |
-| `replicated_push` | 677.9 / **1,316.0** | **1,219.1** / 1,291.1 | 190.45 vs **29.20 ms** | 996 vs **252 MiB** | `4.98 / 2.62` vs **`1.12 / 0.46`** |
+| `reduce_memory` | 804.2 / 589.2 | **2,533.2** / **660.1** | 54.45 vs **14.05** ms | 380 vs **85 MiB** | 5.66 vs **0.42** |
+| `reduce_disk` | **661.2** / 3,092.2 | 597.9 / **3,915.3** | 42.23 vs **10.88** ms | 325 vs **44 MiB** | 1.88 vs **0.51** |
+| `map_partition` | 1,062.4 / 1,494.5 | **2,704.4** / **4,987.0** | 5.66 vs **1.77** ms | 625 vs **217 MiB** | 3.82 vs **0.77** |
+| `high_fanout` | 630.8 / 1,014.8 | **978.1** / **1,910.2** | 108.33 vs **22.97** ms | 410 vs **167 MiB** | 5.01 vs **1.04** |
+| `memory_pressure` | **647.8** / 2,224.9 | 622.7 / **3,288.4** | 41.25 vs **8.77** ms | 560 vs **328 MiB** | 1.92 vs **0.50** |
+| `mixed_rw` | 461.5 / 1,384.6 | **500.3** / **1,500.8** | 31.01 vs **14.83** ms | 326 vs **72 MiB** | 1.97 vs **0.58** |
+| `replicated_push` | 916.8 / 3,187.8 | **1,204.9** / **4,049.3** | 149.06 vs **29.70** ms | 722 vs **180 MiB** | 3.12 vs **0.58** |
 
-Plaintext TCP disk fetches use safe `nix::sys::sendfile::sendfile` (with cached-FD `pread(2)` fallback for TLS). Local single-host disk fetches primarily hit the OS page cache, and single-disk APFS flush bursts introduce variance in disk-heavy runs. See [`benchmarks/README.md`](benchmarks/README.md) for full methodology and caveats.
+Plaintext TCP disk fetches use safe `nix::sys::sendfile::sendfile` (with cached-FD `pread(2)` fallback for TLS). Private footprint measures `ri_phys_footprint` on macOS (`RssAnon + VmSwap` on Linux). In `mixed_interop`, p99 values show `JVM primary -> Rust replica / Rust primary -> JVM replica`. In `mixed_rw`, Push and Fetch rates are sustained concurrent rates over the shared overlap window. Local single-host disk fetches primarily hit the OS page cache, and single-disk APFS flush bursts introduce variance in disk-heavy runs. See [`benchmarks/README.md`](benchmarks/README.md) for full methodology and caveats.
 
 </details>
 
-To reproduce locally:
+To reproduce locally (and regenerate this section):
 
 ```sh
-cargo build --release --locked --bin celeborn-worker
-python3 benchmarks/run.py --smoke   # quick integrity check
-python3 benchmarks/run.py           # full Cold + C2-warmed suite
+python3 benchmarks/run.py --setup-baseline             # one-time pinned Celeborn 0.7.0 build
+python3 benchmarks/run.py --build-rust --smoke         # quick 8-scenario integrity check
+python3 benchmarks/run.py --build-rust --update-readme # full suite + update README.md
 ```
+<!-- BENCHMARKS:END -->
 
 ## License
 

@@ -1,6 +1,6 @@
 package org.apache.celeborn.bench
 
-import java.io.{BufferedInputStream, BufferedOutputStream, BufferedReader, InputStreamReader, OutputStream}
+import java.io.{BufferedInputStream, BufferedOutputStream, BufferedReader, DataOutputStream, FileOutputStream, InputStreamReader, OutputStream}
 import java.net.{InetSocketAddress, Socket}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -82,6 +82,36 @@ final class LatencyRecorder {
       byBucket.put(label, computePercentiles(values.toArray))
     }
     JsonUtil.obj("overall" -> computePercentiles(all.toArray), "by_target" -> byBucket)
+  }
+
+  def dumpSamplesToFile(path: String, bucketLabels: Map[String, String]): Unit = {
+    val grouped = new mutable.HashMap[String, mutable.ArrayBuffer[Long]]()
+    perBucket.asScala.foreach { case (bucket, queue) =>
+      val label = bucketLabels.getOrElse(bucket, bucket)
+      val arr = grouped.getOrElseUpdate(label, new mutable.ArrayBuffer[Long]())
+      val it = queue.iterator()
+      while (it.hasNext) {
+        arr += it.next().longValue()
+      }
+    }
+    val dos = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(path), 65536))
+    try {
+      val sorted = grouped.toSeq.sortBy(_._1)
+      dos.writeInt(sorted.size)
+      sorted.foreach { case (label, values) =>
+        val labelBytes = label.getBytes(StandardCharsets.UTF_8)
+        dos.writeInt(labelBytes.length)
+        dos.write(labelBytes)
+        dos.writeInt(values.length)
+        var i = 0
+        while (i < values.length) {
+          dos.writeLong(values(i))
+          i += 1
+        }
+      }
+    } finally {
+      dos.close()
+    }
   }
 
   private def computePercentiles(samples: Array[Long]): java.util.Map[String, AnyRef] = {
@@ -342,6 +372,8 @@ object BenchMaster {
       "celeborn.metrics.enabled" -> "false",
       "celeborn.worker.heartbeat.timeout" -> "120s",
       "celeborn.storage.availableTypes" -> storageTypes,
+      "celeborn.master.excludeWorker.autoReleaseHighWorkLoadEnabled" -> "true",
+      "celeborn.master.excludeWorker.autoReleaseHighWorkLoadRatioThreshold" -> "0.0",
     )
 
     val cluster = new MiniClusterFeature {}
@@ -410,8 +442,14 @@ object BenchMaster {
     route("/clear-workers") { exchange =>
       master.statusSystem.workersMap.synchronized {
         master.statusSystem.workersMap.clear()
+        master.statusSystem.availableWorkers.clear()
+        master.statusSystem.excludedWorkers.clear()
+        master.statusSystem.manuallyExcludedWorkers.clear()
+        master.statusSystem.lostWorkers.clear()
+        master.statusSystem.shutdownWorkers.clear()
+        master.statusSystem.workerEventInfos.clear()
       }
-      master.statusSystem.availableWorkers.clear()
+      master.statusSystem.registeredAppAndShuffles.clear()
       sendJson(exchange, 200, JsonUtil.obj("cleared" -> true))
     }
 
@@ -426,13 +464,21 @@ object BenchMaster {
 
     shutdownLatch.await()
     server.stop(0)
-    try { cluster.shutdownMiniCluster() } catch { case _: Throwable => () }
-    System.exit(0)
+    System.out.flush()
+    System.err.flush()
+    Runtime.getRuntime.halt(0)
   }
 }
 
 object BenchClient {
   private val PRIMARY_MODE: Byte = 0.toByte
+  private val NoopMetricsCallback = new MetricsCallback {
+    override def incBytesRead(bytesWritten: Long): Unit = {}
+    override def incReadTime(time: Long): Unit = {}
+  }
+
+  private def submit[T](pool: java.util.concurrent.ExecutorService)(body: => T): java.util.concurrent.Future[T] =
+    pool.submit(new Callable[T] { override def call(): T = body })
 
   private def buildFrame(messageSize: Int, frameType: Int, rest: Array[Byte]): Array[Byte] = {
     val out = ByteBuffer.allocate(9 + rest.length)
@@ -521,6 +567,8 @@ object BenchClient {
       .set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_PERWORKER.key, maxInFlight.toString)
       .set(CelebornConf.CLIENT_PUSH_MAX_REQS_IN_FLIGHT_TOTAL.key, (maxInFlight * 4).toString)
       .set(CelebornConf.CLIENT_SHUFFLE_INTEGRITY_CHECK_ENABLED.key, "false")
+      .set("celeborn.client.push.excludeWorkerOnFailure.enabled", "false")
+      .set("celeborn.client.fetch.excludeWorkerOnFailure.enabled", "false")
       .set("celeborn.data.io.numConnectionsPerPeer", connectionsPerPeer.toString)
       .set("celeborn.push.io.threads", ioThreads.toString)
       .set("celeborn.fetch.io.threads", ioThreads.toString)
@@ -539,74 +587,121 @@ object BenchClient {
     val shuffleClient = new InstrumentedShuffleClient(appId, clientConf, UserIdentifier("bench", "user"), recorder)
     shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
     val shuffleCounter = new AtomicInteger(1)
+    var uncleanedShuffleId = -1
+
+    def cleanupPending(): Unit = if (uncleanedShuffleId > 0) {
+      try { shuffleClient.cleanupShuffle(uncleanedShuffleId) } catch { case _: Throwable => () }
+      uncleanedShuffleId = -1
+    }
+
+    val reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))
+
+    def awaitBarrier(name: String, enabled: Boolean): Unit = {
+      if (!enabled) return
+      JsonUtil.emitEvent("barrier", JsonUtil.obj("name" -> name))
+      val resp = reader.readLine()
+      if (resp == null || !resp.trim.equalsIgnoreCase("GO")) {
+        throw new IllegalStateException(s"Unexpected barrier response for '$name': $resp")
+      }
+    }
 
     def runPhase(
         phaseCfg: java.util.Map[String, AnyRef],
         recordLatency: Boolean,
-        cleanupFinal: Boolean): java.util.Map[String, AnyRef] = {
+        cleanupFinal: Boolean,
+        samplesDumpPath: String = "",
+        syncPhases: Boolean = false): java.util.Map[String, AnyRef] = {
       if (recordLatency) {
         recorder.reset()
         recorder.setEnabled(true)
       } else {
         recorder.setEnabled(false)
       }
+      val barrierFn: String => Unit = name => awaitBarrier(name, syncPhases && recordLatency)
       try {
-        if (mode == "map_partition") {
-          runMapPartitionPhase(appId, shuffleClient, recorder, phaseCfg, shuffleCounter, workerLabels.toMap, recordLatency, cleanupFinal)
+        val result = if (mode == "map_partition") {
+          runMapPartitionPhase(
+            appId, shuffleClient, recorder, phaseCfg, shuffleCounter,
+            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn)
+        } else if (mode == "mixed_rw") {
+          runMixedRwPhase(
+            shuffleClient, recorder, phaseCfg, shuffleCounter,
+            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn)
         } else {
-          runReducePhase(shuffleClient, recorder, phaseCfg, shuffleCounter, workerLabels.toMap, recordLatency, cleanupFinal)
+          runReducePhase(
+            shuffleClient, recorder, phaseCfg, shuffleCounter,
+            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn)
         }
+        if (!cleanupFinal) uncleanedShuffleId = shuffleCounter.get() - 1
+        if (recordLatency && samplesDumpPath.nonEmpty) {
+          recorder.dumpSamplesToFile(samplesDumpPath, workerLabels.toMap)
+        }
+        result
       } finally {
         recorder.setEnabled(false)
       }
     }
 
-    try {
-      val clientWarmupCfg = cfg.get("clientWarmup").asInstanceOf[java.util.Map[String, AnyRef]]
-      val coldCfg = cfg.get("cold").asInstanceOf[java.util.Map[String, AnyRef]]
-      val warmupCfg = cfg.get("warmup").asInstanceOf[java.util.Map[String, AnyRef]]
-      val measureCfg = cfg.get("measure").asInstanceOf[java.util.Map[String, AnyRef]]
-      val reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))
+    val clientWarmupCfg = cfg.get("clientWarmup").asInstanceOf[java.util.Map[String, AnyRef]]
+    val coldCfg = cfg.get("cold").asInstanceOf[java.util.Map[String, AnyRef]]
+    val warmupCfg = cfg.get("warmup").asInstanceOf[java.util.Map[String, AnyRef]]
+    val measureCfg = cfg.get("measure").asInstanceOf[java.util.Map[String, AnyRef]]
 
-      // 0a. Pre-warm BenchClient & BenchMaster against throwaway worker(s) before cold target pass.
-      if (clientWarmupCfg != null) {
-        JsonUtil.emitEvent("client_warmup_done", runPhase(clientWarmupCfg, recordLatency = false, cleanupFinal = true))
+    def applyCmdArgs(argStr: String): (String, Boolean) = {
+      if (argStr.isEmpty) return ("", false)
+      val m = JsonUtil.readMap(argStr)
+      val rawLbls = m.get("workerLabels").asInstanceOf[java.util.Map[String, AnyRef]]
+      if (rawLbls != null) {
+        workerLabels.clear()
+        rawLbls.asScala.foreach { case (k, v) => workerLabels.put(k, v.toString) }
       }
-
-      // 0b. Cold (unwarmed) target worker measured pass right after target worker startup.
-      if (coldCfg != null) {
-        JsonUtil.emitEvent("cold_ready", JsonUtil.obj())
-        val coldLine = reader.readLine()
-        if (coldLine == null || (!coldLine.trim.startsWith("GO_COLD") && !coldLine.trim.equalsIgnoreCase("GO"))) {
-          throw new IllegalStateException(s"Expected GO_COLD signal on stdin, got: $coldLine")
-        }
-        val trimmed = coldLine.trim
-        if (trimmed.startsWith("GO_COLD ")) {
-          val labelsJson = trimmed.substring("GO_COLD ".length).trim
-          if (labelsJson.nonEmpty) {
-            workerLabels.clear()
-            JsonUtil.readMap(labelsJson).asScala.foreach { case (k, v) => workerLabels.put(k, v.toString) }
-          }
-        }
-        JsonUtil.emitEvent("cold_done", runPhase(coldCfg, recordLatency = true, cleanupFinal = true))
-      }
-
-      // 1. Target worker C2 JIT warmup pass (excluded from both cold and warm timing).
-      JsonUtil.emitEvent("warmup_done", runPhase(warmupCfg, recordLatency = false, cleanupFinal = true))
-
-      // 2. Wait for orchestrator GO signal so warm worker CPU/RSS snapshots exclude warmup.
-      val line = reader.readLine()
-      if (line == null || !line.trim.equalsIgnoreCase("GO")) {
-        throw new IllegalStateException(s"Expected GO signal on stdin, got: $line")
-      }
-
-      // 3. C2-warmed steady-state measured pass.
-      JsonUtil.emitEvent("measure_done", runPhase(measureCfg, recordLatency = true, cleanupFinal = false))
-    } finally {
-      try { shuffleClient.shutdown() } catch { case _: Throwable => () }
-      try { lifecycleManager.stop() } catch { case _: Throwable => () }
-      try { lifecycleManager.rpcEnv.shutdown() } catch { case _: Throwable => () }
+      val sp = Option(m.get("samplesPath")).map(_.toString).getOrElse("")
+      val sync = boolOpt(m, "syncPhases", false)
+      (sp, sync)
     }
+
+    if (clientWarmupCfg != null) {
+      JsonUtil.emitEvent("client_warmup_done", runPhase(clientWarmupCfg, recordLatency = false, cleanupFinal = true))
+    }
+
+    var running = true
+    while (running) {
+      val rawLine = reader.readLine()
+      if (rawLine == null) {
+        running = false
+      } else {
+        val line = rawLine.trim
+        if (line.isEmpty) {
+          // ignore
+        } else if (line.equalsIgnoreCase("QUIT") || line.equalsIgnoreCase("DONE")) {
+          cleanupPending()
+          running = false
+        } else if (line.startsWith("RUN_COLD")) {
+          cleanupPending()
+          val (sp, sync) = applyCmdArgs(line.substring("RUN_COLD".length).trim)
+          if (coldCfg == null) throw new IllegalStateException("Received RUN_COLD without cold phase config")
+          JsonUtil.emitEvent(
+            "cold_done",
+            runPhase(coldCfg, recordLatency = true, cleanupFinal = true, samplesDumpPath = sp, syncPhases = sync))
+        } else if (line.startsWith("RUN_WARMUP")) {
+          cleanupPending()
+          applyCmdArgs(line.substring("RUN_WARMUP".length).trim)
+          JsonUtil.emitEvent("warmup_done", runPhase(warmupCfg, recordLatency = false, cleanupFinal = true))
+        } else if (line.startsWith("RUN_MEASURE")) {
+          val (sp, sync) = applyCmdArgs(line.substring("RUN_MEASURE".length).trim)
+          if (measureCfg == null) throw new IllegalStateException("Received RUN_MEASURE without measure phase config")
+          JsonUtil.emitEvent(
+            "measure_done",
+            runPhase(measureCfg, recordLatency = true, cleanupFinal = false, samplesDumpPath = sp, syncPhases = sync))
+        } else {
+          throw new IllegalStateException(s"Unexpected BenchClient command: $line")
+        }
+      }
+    }
+
+    System.out.flush()
+    System.err.flush()
+    Runtime.getRuntime.halt(0)
   }
 
   private def emitPhaseBoundary(phase: String, enabled: Boolean): Unit = {
@@ -641,12 +736,17 @@ object BenchClient {
       recordLatency: Boolean,
       recorder: LatencyRecorder,
       workerLabels: Map[String, String],
-      extra: (String, Any)*): java.util.Map[String, AnyRef] = {
+      wallSecondsOverride: Option[Double] = None,
+      extra: Seq[(String, Any)] = Nil): java.util.Map[String, AnyRef] = {
     val totalPushS = totalPushNanos.toDouble / 1e9
     val totalCommitS = totalCommitNanos.toDouble / 1e9
     val totalFetchS = totalFetchNanos.toDouble / 1e9
-    val totalS = totalPushS + totalCommitS + totalFetchS
-    val totalMiB = totalBytesPushed.toDouble / (1024.0 * 1024.0)
+    val totalS = wallSecondsOverride.getOrElse(totalPushS + totalCommitS + totalFetchS)
+    val pushedMiB = totalBytesPushed.toDouble / (1024.0 * 1024.0)
+    val fetchedMiB = totalBytesFetched.toDouble / (1024.0 * 1024.0)
+
+    val pushDenomS = if (mode == "mixed_rw") totalS else totalPushS
+    val fetchDenomS = if (mode == "mixed_rw") totalS else totalFetchS
 
     val out = JsonUtil.obj(
       "mode" -> mode,
@@ -661,15 +761,177 @@ object BenchClient {
       "totalSeconds" -> totalS,
       "clientFillCpuSeconds" -> (totalFillNanos.toDouble / 1e9),
       "clientVerifyCpuSeconds" -> (totalVerifyNanos.toDouble / 1e9),
-      "pushMiBPerSec" -> (totalMiB / totalPushS),
-      "fetchMiBPerSec" -> (totalMiB / totalFetchS),
-      "endToEndMiBPerSec" -> ((totalMiB * 2.0) / totalS),
+      "pushMiBPerSec" -> (if (pushDenomS > 0.0) pushedMiB / pushDenomS else 0.0),
+      "fetchMiBPerSec" -> (if (fetchDenomS > 0.0) fetchedMiB / fetchDenomS else 0.0),
+      "endToEndMiBPerSec" -> (if (totalS > 0.0) (pushedMiB + fetchedMiB) / totalS else 0.0),
     )
     extra.foreach { case (k, v) => out.put(k, v.asInstanceOf[AnyRef]) }
     if (recordLatency) {
       out.put("pushLatency", recorder.summarize(workerLabels))
     }
     out
+  }
+
+  private def executeReducePushAndCommit(
+      shuffleClient: InstrumentedShuffleClient,
+      pool: java.util.concurrent.ExecutorService,
+      shuffleId: Int,
+      attemptId: Int,
+      numPartitions: Int,
+      numMappers: Int,
+      recordsPerMapperPerPartition: Int,
+      recordSize: Int,
+      useMergeData: Boolean,
+      basePayload: Array[Byte],
+      workerLabels: Map[String, String],
+      placementCounts: mutable.HashMap[String, Int],
+      emitBoundaries: Boolean,
+      barrierFn: String => Unit = _ => ()): (Long, Long, Long, Long) = {
+    val locMap = shuffleClient.getPartitionLocation(shuffleId, numMappers, numPartitions)
+    for (p <- 0 until numPartitions) {
+      val loc = locMap.get(Integer.valueOf(p))
+      if (loc != null) {
+        val primaryLabel = workerLabels.getOrElse(loc.hostAndPushPort(), loc.hostAndPushPort())
+        val key = if (loc.getPeer != null) {
+          val peerLabel = workerLabels.getOrElse(loc.getPeer.hostAndPushPort(), loc.getPeer.hostAndPushPort())
+          s"${primaryLabel}->${peerLabel}"
+        } else {
+          primaryLabel
+        }
+        placementCounts.synchronized {
+          placementCounts.put(key, placementCounts.getOrElse(key, 0) + 1)
+        }
+      }
+    }
+
+    // Phase A: Concurrent Push (pushData or mergeData/pushMergedData)
+    if (emitBoundaries) barrierFn("before_push")
+    emitPhaseBoundary("push_start", emitBoundaries)
+    val pushStart = System.nanoTime()
+    val mapperFutures = (0 until numMappers).map { mapId =>
+      submit(pool) {
+        val buf = new Array[Byte](recordSize)
+        val crc = new CRC32()
+        var bytes = 0L
+        var fillNanos = 0L
+        var seq = 0
+        while (seq < recordsPerMapperPerPartition) {
+          var pIdx = 0
+          while (pIdx < numPartitions) {
+            val partitionId = (pIdx + mapId) % numPartitions
+            val t0 = System.nanoTime()
+            RecordCodec.fillRecord(buf, basePayload, shuffleId, partitionId, mapId, seq, crc)
+            fillNanos += (System.nanoTime() - t0)
+            if (useMergeData) {
+              shuffleClient.mergeData(shuffleId, mapId, attemptId, partitionId, buf, 0, recordSize, numMappers, numPartitions)
+            } else {
+              shuffleClient.pushData(shuffleId, mapId, attemptId, partitionId, buf, 0, recordSize, numMappers, numPartitions)
+            }
+            bytes += recordSize
+            pIdx += 1
+          }
+          seq += 1
+        }
+        if (useMergeData) shuffleClient.pushMergedData(shuffleId, mapId, attemptId)
+        shuffleClient.awaitMapperInFlight(shuffleId, mapId, attemptId, 180000L)
+        (bytes, fillNanos)
+      }
+    }
+    var iterPushed = 0L
+    var iterFillNanos = 0L
+    mapperFutures.foreach { f => val (b, fn) = f.get(); iterPushed += b; iterFillNanos += fn }
+    val pushEnd = System.nanoTime()
+    emitPhaseBoundary("push_end", emitBoundaries)
+    if (emitBoundaries) barrierFn("after_push")
+
+    // Phase B: Commit (mapperEnd across all mappers)
+    emitPhaseBoundary("commit_start", emitBoundaries)
+    val commitStart = System.nanoTime()
+    (0 until numMappers).map(mapId => submit(pool)(shuffleClient.mapperEnd(shuffleId, mapId, attemptId, numMappers, numPartitions))).foreach(_.get())
+    val commitEnd = System.nanoTime()
+    emitPhaseBoundary("commit_end", emitBoundaries)
+    if (emitBoundaries) barrierFn("after_commit")
+
+    (iterPushed, iterFillNanos, pushEnd - pushStart, commitEnd - commitStart)
+  }
+
+  private def executeReduceFetch(
+      shuffleClient: InstrumentedShuffleClient,
+      pool: java.util.concurrent.ExecutorService,
+      shuffleId: Int,
+      numPartitions: Int,
+      numMappers: Int,
+      numReducers: Int,
+      recordsPerMapperPerPartition: Int,
+      recordSize: Int,
+      emitBoundaries: Boolean): (Long, Long, Long, Long) = {
+    val nextPartition = new AtomicInteger(0)
+    val expectedRecordsPerPart = numMappers * recordsPerMapperPerPartition
+    val expectedBytesPerPart = expectedRecordsPerPart.toLong * recordSize.toLong
+    emitPhaseBoundary("fetch_start", emitBoundaries)
+    val fetchStart = System.nanoTime()
+    val reducerFutures = (0 until numReducers).map { reducerIdx =>
+      submit(pool) {
+        val readBuf = new Array[Byte](65536)
+        val recordBuf = new Array[Byte](recordSize)
+        val crc = new CRC32()
+        var fetchedBytes = 0L
+        var verifiedRecords = 0L
+        var verifyNanos = 0L
+        var p = nextPartition.getAndIncrement()
+        while (p < numPartitions) {
+          val seen = new BitSet(expectedRecordsPerPart)
+          val stream = shuffleClient.readPartition(
+            shuffleId, shuffleId, p, 0, reducerIdx.toLong, 0, Integer.MAX_VALUE,
+            null, null, null, null, null, null, NoopMetricsCallback, true)
+          var partBytes = 0L
+          var recPos = 0
+          try {
+            var n = stream.read(readBuf)
+            while (n >= 0) {
+              var off = 0
+              while (off < n) {
+                val toCopy = math.min(recordSize - recPos, n - off)
+                System.arraycopy(readBuf, off, recordBuf, recPos, toCopy)
+                recPos += toCopy
+                off += toCopy
+                if (recPos == recordSize) {
+                  val tv0 = System.nanoTime()
+                  RecordCodec.verifyRecord(
+                    recordBuf, 0, recordSize, shuffleId, p,
+                    numMappers, recordsPerMapperPerPartition, seen, crc)
+                  verifyNanos += (System.nanoTime() - tv0)
+                  verifiedRecords += 1
+                  recPos = 0
+                }
+              }
+              partBytes += n
+              n = stream.read(readBuf)
+            }
+          } finally {
+            stream.close()
+          }
+          if (recPos != 0 || partBytes != expectedBytesPerPart) {
+            throw new IllegalStateException(
+              s"Partition $p byte count mismatch: got $partBytes expected $expectedBytesPerPart (trailing=$recPos)")
+          }
+          if (seen.cardinality() != expectedRecordsPerPart) {
+            throw new IllegalStateException(
+              s"Partition $p missing records: verified ${seen.cardinality()} expected $expectedRecordsPerPart")
+          }
+          fetchedBytes += partBytes
+          p = nextPartition.getAndIncrement()
+        }
+        (fetchedBytes, verifiedRecords, verifyNanos)
+      }
+    }
+    var iterFetched = 0L
+    var iterVerified = 0L
+    var iterVerifyNanos = 0L
+    reducerFutures.foreach { f => val (b, r, vn) = f.get(); iterFetched += b; iterVerified += r; iterVerifyNanos += vn }
+    val fetchEnd = System.nanoTime()
+    emitPhaseBoundary("fetch_end", emitBoundaries)
+    (iterFetched, iterVerified, iterVerifyNanos, fetchEnd - fetchStart)
   }
 
   private def runReducePhase(
@@ -679,7 +941,8 @@ object BenchClient {
       shuffleCounter: AtomicInteger,
       workerLabels: Map[String, String],
       recordLatency: Boolean,
-      cleanupFinal: Boolean): java.util.Map[String, AnyRef] = {
+      cleanupFinal: Boolean,
+      barrierFn: String => Unit): java.util.Map[String, AnyRef] = {
     val numPartitions = intOpt(phaseCfg, "numPartitions", 8)
     val numMappers = intOpt(phaseCfg, "numMappers", 4)
     val numReducers = intOpt(phaseCfg, "numReducers", 4)
@@ -691,217 +954,42 @@ object BenchClient {
 
     val basePayload = RecordCodec.buildBasePayload(recordSize)
     val pool = Executors.newFixedThreadPool(math.max(numMappers, numReducers))
-    val iterResults = new java.util.ArrayList[java.util.Map[String, AnyRef]]()
     val placementCounts = new mutable.HashMap[String, Int]()
 
-    var totalBytesPushed = 0L
-    var totalBytesFetched = 0L
-    var totalPushNanos = 0L
-    var totalCommitNanos = 0L
-    var totalFetchNanos = 0L
-    var totalFillNanos = 0L
-    var totalVerifyNanos = 0L
-    var totalRecordsVerified = 0L
-
-    val metricsCallback = new MetricsCallback {
-      override def incBytesRead(bytesWritten: Long): Unit = {}
-      override def incReadTime(time: Long): Unit = {}
-    }
+    var totalBytesPushed, totalBytesFetched, totalPushNanos, totalCommitNanos,
+        totalFetchNanos, totalFillNanos, totalVerifyNanos, totalRecordsVerified = 0L
 
     try {
       for (iter <- 0 until iterations) {
         val shuffleId = shuffleCounter.getAndIncrement()
-        val attemptId = 0
-
-        val locMap = shuffleClient.getPartitionLocation(shuffleId, numMappers, numPartitions)
-        for (p <- 0 until numPartitions) {
-          val loc = locMap.get(Integer.valueOf(p))
-          if (loc != null) {
-            val primaryLabel = workerLabels.getOrElse(loc.hostAndPushPort(), loc.hostAndPushPort())
-            val key = if (loc.getPeer != null) {
-              val peerLabel = workerLabels.getOrElse(loc.getPeer.hostAndPushPort(), loc.getPeer.hostAndPushPort())
-              s"${primaryLabel}->${peerLabel}"
-            } else {
-              primaryLabel
-            }
-            placementCounts.put(key, placementCounts.getOrElse(key, 0) + 1)
-          }
-        }
-
-        // Phase A: Concurrent Push (pushData or mergeData/pushMergedData)
-        emitPhaseBoundary("push_start", recordLatency)
-        val pushStart = System.nanoTime()
-        val mapperFutures = (0 until numMappers).map { mapId =>
-          pool.submit(new Callable[(Long, Long)] {
-            override def call(): (Long, Long) = {
-              val buf = new Array[Byte](recordSize)
-              val crc = new CRC32()
-              var bytes = 0L
-              var fillNanos = 0L
-              var seq = 0
-              while (seq < recordsPerMapperPerPartition) {
-                var pIdx = 0
-                while (pIdx < numPartitions) {
-                  val partitionId = (pIdx + mapId) % numPartitions
-                  val t0 = System.nanoTime()
-                  RecordCodec.fillRecord(buf, basePayload, shuffleId, partitionId, mapId, seq, crc)
-                  fillNanos += (System.nanoTime() - t0)
-                  if (useMergeData) {
-                    shuffleClient.mergeData(shuffleId, mapId, attemptId, partitionId, buf, 0, recordSize, numMappers, numPartitions)
-                  } else {
-                    shuffleClient.pushData(shuffleId, mapId, attemptId, partitionId, buf, 0, recordSize, numMappers, numPartitions)
-                  }
-                  bytes += recordSize
-                  pIdx += 1
-                }
-                seq += 1
-              }
-              if (useMergeData) {
-                shuffleClient.pushMergedData(shuffleId, mapId, attemptId)
-              }
-              shuffleClient.awaitMapperInFlight(shuffleId, mapId, attemptId, 180000L)
-              (bytes, fillNanos)
-            }
-          })
-        }
-        var iterPushed = 0L
-        var iterFillNanos = 0L
-        mapperFutures.foreach { f =>
-          val (b, fn) = f.get()
-          iterPushed += b
-          iterFillNanos += fn
-        }
-        val pushEnd = System.nanoTime()
-        emitPhaseBoundary("push_end", recordLatency)
-
-        // Phase B: Commit (mapperEnd across all mappers)
-        emitPhaseBoundary("commit_start", recordLatency)
-        val commitStart = System.nanoTime()
-        val commitFutures = (0 until numMappers).map { mapId =>
-          pool.submit(new Callable[Unit] {
-            override def call(): Unit = {
-              shuffleClient.mapperEnd(shuffleId, mapId, attemptId, numMappers, numPartitions)
-            }
-          })
-        }
-        commitFutures.foreach(_.get())
-        val commitEnd = System.nanoTime()
-        emitPhaseBoundary("commit_end", recordLatency)
-
-        // Phase C: Concurrent Fetch + Exact CRC32 & BitSet Verification
-        val nextPartition = new AtomicInteger(0)
-        val expectedRecordsPerPart = numMappers * recordsPerMapperPerPartition
-        val expectedBytesPerPart = expectedRecordsPerPart.toLong * recordSize.toLong
-        emitPhaseBoundary("fetch_start", recordLatency)
-        val fetchStart = System.nanoTime()
-        val reducerFutures = (0 until numReducers).map { reducerIdx =>
-          pool.submit(new Callable[(Long, Long, Long)] {
-            override def call(): (Long, Long, Long) = {
-              val readBuf = new Array[Byte](65536)
-              val recordBuf = new Array[Byte](recordSize)
-              val crc = new CRC32()
-              var fetchedBytes = 0L
-              var verifiedRecords = 0L
-              var verifyNanos = 0L
-              var p = nextPartition.getAndIncrement()
-              while (p < numPartitions) {
-                val seen = new BitSet(expectedRecordsPerPart)
-                val stream = shuffleClient.readPartition(
-                  shuffleId, shuffleId, p, 0, reducerIdx.toLong, 0, Integer.MAX_VALUE,
-                  null, null, null, null, null, null, metricsCallback, true)
-                var partBytes = 0L
-                var recPos = 0
-                try {
-                  var n = stream.read(readBuf)
-                  while (n >= 0) {
-                    var off = 0
-                    while (off < n) {
-                      val toCopy = math.min(recordSize - recPos, n - off)
-                      System.arraycopy(readBuf, off, recordBuf, recPos, toCopy)
-                      recPos += toCopy
-                      off += toCopy
-                      if (recPos == recordSize) {
-                        val tv0 = System.nanoTime()
-                        RecordCodec.verifyRecord(
-                          recordBuf, 0, recordSize, shuffleId, p,
-                          numMappers, recordsPerMapperPerPartition, seen, crc)
-                        verifyNanos += (System.nanoTime() - tv0)
-                        verifiedRecords += 1
-                        recPos = 0
-                      }
-                    }
-                    partBytes += n
-                    n = stream.read(readBuf)
-                  }
-                } finally {
-                  stream.close()
-                }
-                if (recPos != 0 || partBytes != expectedBytesPerPart) {
-                  throw new IllegalStateException(
-                    s"Partition $p byte count mismatch: got $partBytes expected $expectedBytesPerPart (trailing=$recPos)")
-                }
-                if (seen.cardinality() != expectedRecordsPerPart) {
-                  throw new IllegalStateException(
-                    s"Partition $p missing records: verified ${seen.cardinality()} expected $expectedRecordsPerPart")
-                }
-                fetchedBytes += partBytes
-                p = nextPartition.getAndIncrement()
-              }
-              (fetchedBytes, verifiedRecords, verifyNanos)
-            }
-          })
-        }
-        var iterFetched = 0L
-        var iterVerified = 0L
-        var iterVerifyNanos = 0L
-        reducerFutures.foreach { f =>
-          val (b, r, vn) = f.get()
-          iterFetched += b
-          iterVerified += r
-          iterVerifyNanos += vn
-        }
-        val fetchEnd = System.nanoTime()
-        emitPhaseBoundary("fetch_end", recordLatency)
-
+        val (iterPushed, iterFillNanos, iterPushNanos, iterCommitNanos) = executeReducePushAndCommit(
+          shuffleClient, pool, shuffleId, 0, numPartitions, numMappers,
+          recordsPerMapperPerPartition, recordSize, useMergeData, basePayload,
+          workerLabels, placementCounts, emitBoundaries = recordLatency, barrierFn = barrierFn)
+        val (iterFetched, iterVerified, iterVerifyNanos, iterFetchNanos) = executeReduceFetch(
+          shuffleClient, pool, shuffleId, numPartitions, numMappers, numReducers,
+          recordsPerMapperPerPartition, recordSize, emitBoundaries = recordLatency)
+        if (recordLatency) barrierFn("after_fetch")
         if (iterPushed != iterFetched) {
           throw new IllegalStateException(s"Total pushed ($iterPushed) != fetched ($iterFetched)")
         }
-
-        val pushS = (pushEnd - pushStart).toDouble / 1e9
-        val commitS = (commitEnd - commitStart).toDouble / 1e9
-        val fetchS = (fetchEnd - fetchStart).toDouble / 1e9
-        val mib = iterPushed.toDouble / (1024.0 * 1024.0)
-        iterResults.add(JsonUtil.obj(
-          "iteration" -> iter,
-          "shuffleId" -> shuffleId,
-          "bytes" -> iterPushed,
-          "recordsVerified" -> iterVerified,
-          "pushSeconds" -> pushS,
-          "commitSeconds" -> commitS,
-          "fetchSeconds" -> fetchS,
-          "pushMiBPerSec" -> (mib / pushS),
-          "fetchMiBPerSec" -> (mib / fetchS),
-        ))
-
         totalBytesPushed += iterPushed
         totalBytesFetched += iterFetched
-        totalPushNanos += (pushEnd - pushStart)
-        totalCommitNanos += (commitEnd - commitStart)
-        totalFetchNanos += (fetchEnd - fetchStart)
+        totalPushNanos += iterPushNanos
+        totalCommitNanos += iterCommitNanos
+        totalFetchNanos += iterFetchNanos
         totalFillNanos += iterFillNanos
         totalVerifyNanos += iterVerifyNanos
         totalRecordsVerified += iterVerified
-
         cleanupIteration(shuffleClient, shuffleId, iter, iterations, cleanupFinal, recordLatency)
+        if (recordLatency && (cleanupFinal || iter + 1 < iterations)) barrierFn("after_cleanup")
       }
     } finally {
       pool.shutdownNow()
     }
 
     val placementOut = new java.util.LinkedHashMap[String, AnyRef]()
-    placementCounts.toSeq.sortBy(_._1).foreach { case (k, v) =>
-      placementOut.put(k, java.lang.Integer.valueOf(v))
-    }
+    placementCounts.toSeq.sortBy(_._1).foreach { case (k, v) => placementOut.put(k, java.lang.Integer.valueOf(v)) }
     buildPhaseSummary(
       mode = "reduce",
       iterations = iterations,
@@ -916,9 +1004,125 @@ object BenchClient {
       recordLatency = recordLatency,
       recorder = recorder,
       workerLabels = workerLabels,
-      "pushApi" -> pushApi,
-      "partitionPlacement" -> placementOut,
-      "perIteration" -> iterResults,
+      extra = Seq("pushApi" -> pushApi, "partitionPlacement" -> placementOut),
+    )
+  }
+
+  private def runMixedRwPhase(
+      shuffleClient: InstrumentedShuffleClient,
+      recorder: LatencyRecorder,
+      phaseCfg: java.util.Map[String, AnyRef],
+      shuffleCounter: AtomicInteger,
+      workerLabels: Map[String, String],
+      recordLatency: Boolean,
+      cleanupFinal: Boolean,
+      barrierFn: String => Unit): java.util.Map[String, AnyRef] = {
+    val numPartitions = intOpt(phaseCfg, "numPartitions", 16)
+    val numMappers = intOpt(phaseCfg, "numMappers", 4)
+    val numReducers = intOpt(phaseCfg, "numReducers", 4)
+    val recordsPerMapperPerPartition = intOpt(phaseCfg, "recordsPerMapperPerPartition", 32)
+    val recordSize = intOpt(phaseCfg, "recordSize", 32768)
+    val iterations = intOpt(phaseCfg, "iterations", 2)
+    val fetchRepeats = math.max(1, intOpt(phaseCfg, "fetchRepeats", 2))
+    val pushApi = strOpt(phaseCfg, "pushApi", "push")
+    val useMergeData = pushApi.equalsIgnoreCase("merge")
+
+    val basePayload = RecordCodec.buildBasePayload(recordSize)
+    val pushPool = Executors.newFixedThreadPool(numMappers)
+    val fetchPool = Executors.newFixedThreadPool(numReducers)
+    val coordPool = Executors.newFixedThreadPool(2)
+    val placementCounts = new mutable.HashMap[String, Int]()
+
+    var totalBytesPushed, totalBytesFetched, totalPushNanos, totalCommitNanos,
+        totalFetchNanos, totalFillNanos, totalVerifyNanos, totalRecordsVerified, totalOverlapNanos = 0L
+
+    try {
+      val wasEnabled = recorder.isEnabled
+      recorder.setEnabled(false)
+      var prevShuffleId = shuffleCounter.getAndIncrement()
+      val (primeBytes, _, _, _) = executeReducePushAndCommit(
+        shuffleClient, pushPool, prevShuffleId, 0, numPartitions, numMappers,
+        recordsPerMapperPerPartition, recordSize, useMergeData, basePayload,
+        workerLabels, placementCounts, emitBoundaries = false)
+
+      if (recordLatency) barrierFn("overlap_ready")
+      if (wasEnabled) recorder.setEnabled(true)
+      emitPhaseBoundary("overlap_start", recordLatency)
+      for (_ <- 0 until iterations) {
+        val nextShuffleId = shuffleCounter.getAndIncrement()
+        val fetchTargetId = prevShuffleId
+        val roundStart = System.nanoTime()
+        val writerF = submit(coordPool)(executeReducePushAndCommit(
+          shuffleClient, pushPool, nextShuffleId, 0, numPartitions, numMappers,
+          recordsPerMapperPerPartition, recordSize, useMergeData, basePayload,
+          workerLabels, placementCounts, emitBoundaries = false))
+        val readerF = submit(coordPool) {
+          var fetched, verified, verifyNanos, fetchNanos = 0L
+          for (_ <- 0 until fetchRepeats) {
+            val (b, v, vn, fn) = executeReduceFetch(
+              shuffleClient, fetchPool, fetchTargetId, numPartitions, numMappers, numReducers,
+              recordsPerMapperPerPartition, recordSize, emitBoundaries = false)
+            fetched += b; verified += v; verifyNanos += vn; fetchNanos += fn
+          }
+          try { shuffleClient.cleanupShuffle(fetchTargetId) } catch { case _: Throwable => () }
+          (fetched, verified, verifyNanos, fetchNanos)
+        }
+        val (iterPushed, iterFillNanos, iterPushNanos, iterCommitNanos) = writerF.get()
+        val (iterFetched, iterVerified, iterVerifyNanos, iterFetchNanos) = readerF.get()
+        totalOverlapNanos += (System.nanoTime() - roundStart)
+        if (iterPushed * fetchRepeats != iterFetched) {
+          throw new IllegalStateException(s"Mixed RW byte mismatch: pushed=${iterPushed}x$fetchRepeats != fetched=$iterFetched")
+        }
+        totalBytesPushed += iterPushed
+        totalBytesFetched += iterFetched
+        totalPushNanos += iterPushNanos
+        totalCommitNanos += iterCommitNanos
+        totalFetchNanos += iterFetchNanos
+        totalFillNanos += iterFillNanos
+        totalVerifyNanos += iterVerifyNanos
+        totalRecordsVerified += iterVerified
+        prevShuffleId = nextShuffleId
+      }
+      emitPhaseBoundary("overlap_end", recordLatency)
+      recorder.setEnabled(false)
+      if (recordLatency) barrierFn("overlap_done")
+
+      val (drainBytes, _, _, _) = executeReduceFetch(
+        shuffleClient, fetchPool, prevShuffleId, numPartitions, numMappers, numReducers,
+        recordsPerMapperPerPartition, recordSize, emitBoundaries = false)
+      if (drainBytes != primeBytes) {
+        throw new IllegalStateException(s"Mixed RW final drain mismatch: got $drainBytes expected $primeBytes")
+      }
+      if (cleanupFinal) {
+        try { shuffleClient.cleanupShuffle(prevShuffleId) } catch { case _: Throwable => () }
+      }
+    } finally {
+      coordPool.shutdownNow(); pushPool.shutdownNow(); fetchPool.shutdownNow()
+    }
+
+    val placementOut = new java.util.LinkedHashMap[String, AnyRef]()
+    placementCounts.toSeq.sortBy(_._1).foreach { case (k, v) => placementOut.put(k, java.lang.Integer.valueOf(v)) }
+    buildPhaseSummary(
+      mode = "mixed_rw",
+      iterations = iterations,
+      totalBytesPushed = totalBytesPushed,
+      totalBytesFetched = totalBytesFetched,
+      totalRecordsVerified = totalRecordsVerified,
+      totalPushNanos = totalPushNanos,
+      totalCommitNanos = totalCommitNanos,
+      totalFetchNanos = totalFetchNanos,
+      totalFillNanos = totalFillNanos,
+      totalVerifyNanos = totalVerifyNanos,
+      recordLatency = recordLatency,
+      recorder = recorder,
+      workerLabels = workerLabels,
+      wallSecondsOverride = Some(totalOverlapNanos.toDouble / 1e9),
+      extra = Seq(
+        "pushApi" -> pushApi,
+        "fetchRepeats" -> fetchRepeats,
+        "overlapSeconds" -> (totalOverlapNanos.toDouble / 1e9),
+        "partitionPlacement" -> placementOut,
+      ),
     )
   }
 
@@ -930,7 +1134,8 @@ object BenchClient {
       shuffleCounter: AtomicInteger,
       workerLabels: Map[String, String],
       recordLatency: Boolean,
-      cleanupFinal: Boolean): java.util.Map[String, AnyRef] = {
+      cleanupFinal: Boolean,
+      barrierFn: String => Unit): java.util.Map[String, AnyRef] = {
     val numMapPartitions = intOpt(phaseCfg, "numMapPartitions", 4)
     val recordsPerPartition = intOpt(phaseCfg, "recordsPerPartition", 64)
     val recordSize = intOpt(phaseCfg, "recordSize", 32768)
@@ -962,6 +1167,7 @@ object BenchClient {
         }
 
         // Phase A: Concurrent pipelined map-partition push via Celeborn Netty TransportClient
+        if (recordLatency) barrierFn("before_push")
         emitPhaseBoundary("push_start", recordLatency)
         val pushStart = System.nanoTime()
         val nextPushPart = new AtomicInteger(0)
@@ -1065,6 +1271,7 @@ object BenchClient {
         }
         val pushEnd = System.nanoTime()
         emitPhaseBoundary("push_end", recordLatency)
+        if (recordLatency) barrierFn("after_push")
 
         // Phase B: Commit via mapPartitionMapperEnd
         emitPhaseBoundary("commit_start", recordLatency)
@@ -1079,6 +1286,7 @@ object BenchClient {
         commitFutures.foreach(_.get())
         val commitEnd = System.nanoTime()
         emitPhaseBoundary("commit_end", recordLatency)
+        if (recordLatency) barrierFn("after_commit")
 
         // Phase C: Concurrent Credit-Stream Fetch + Exact CRC32 & BitSet Verification
         emitPhaseBoundary("fetch_start", recordLatency)
@@ -1210,6 +1418,7 @@ object BenchClient {
         }
         val fetchEnd = System.nanoTime()
         emitPhaseBoundary("fetch_end", recordLatency)
+        if (recordLatency) barrierFn("after_fetch")
 
         totalBytesPushed += iterPushed
         totalBytesFetched += iterFetched
@@ -1221,6 +1430,7 @@ object BenchClient {
         totalRecordsVerified += iterVerified
 
         cleanupIteration(shuffleClient, shuffleId, iter, iterations, cleanupFinal, recordLatency)
+        if (recordLatency && (cleanupFinal || iter + 1 < iterations)) barrierFn("after_cleanup")
       }
     } finally {
       pool.shutdownNow()
