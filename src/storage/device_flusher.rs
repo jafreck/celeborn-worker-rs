@@ -45,8 +45,10 @@ use crate::storage::remote::{
 // Constants & Shared Helpers
 // ============================================================================
 
-/// Default per-worker-thread bounded flush queue capacity.
-pub const DEFAULT_FLUSH_QUEUE_CAPACITY: usize = 1024;
+/// Default per-worker-thread flush queue capacity (`usize::MAX`, matching upstream Apache Celeborn
+/// `Flusher.scala`'s unbounded `LinkedBlockingQueue[FlushTask]`, where backpressure is enforced by
+/// `MemoryManager`'s byte watermarks rather than a fixed task-count ceiling).
+pub const DEFAULT_FLUSH_QUEUE_CAPACITY: usize = usize::MAX;
 
 /// Default bounded pool capacity for recycled [`FlushBuffer`] containers.
 pub const DEFAULT_BUFFER_POOL_CAPACITY: usize = 64;
@@ -2623,25 +2625,51 @@ impl BoundedTaskQueue {
         if self.stopped.load(Ordering::Acquire) {
             return Err(task);
         }
-        let deadline = Instant::now() + timeout;
-        let mut q = self.queue.lock();
-        while q.len() >= self.capacity {
+        // Fast path: non-blocking enqueue when capacity is available (always true for
+        // the default MemoryManager-governed queue).
+        {
+            let mut q = self.queue.lock();
             if self.stopped.load(Ordering::Acquire) {
                 return Err(task);
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if q.len() < self.capacity {
+                q.push_back(task);
+                self.len.fetch_add(1, Ordering::Release);
+                self.not_empty.notify_one();
+                return Ok(());
+            }
+        }
+
+        // Slow path: caller configured a finite `queue_capacity` and the queue is full.
+        // Use `block_in_place` when running on a multi-thread Tokio runtime so waiting
+        // for space does not starve sibling async I/O tasks.
+        let wait_enqueue = || {
+            let deadline = Instant::now() + timeout;
+            let mut q = self.queue.lock();
+            while q.len() >= self.capacity {
+                if self.stopped.load(Ordering::Acquire) {
+                    return Err(task);
+                }
+                if Instant::now() >= deadline {
+                    return Err(task);
+                }
+                self.not_full.wait_until(&mut q, deadline);
+            }
+            if self.stopped.load(Ordering::Acquire) {
                 return Err(task);
             }
-            self.not_full.wait_until(&mut q, deadline);
+            q.push_back(task);
+            self.len.fetch_add(1, Ordering::Release);
+            self.not_empty.notify_one();
+            Ok(())
+        };
+
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(wait_enqueue)
+            }
+            _ => wait_enqueue(),
         }
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(task);
-        }
-        q.push_back(task);
-        self.len.fetch_add(1, Ordering::Release);
-        self.not_empty.notify_one();
-        Ok(())
     }
 
     fn take(&self) -> Option<Box<dyn FlushTask>> {
@@ -2718,7 +2746,8 @@ impl BoundedBufferPool {
 /// Tuning and dependency injection options for constructing a [`Flusher`].
 #[derive(Clone)]
 pub struct FlusherOptions {
-    /// Maximum number of queued tasks per flusher worker thread (bounded).
+    /// Maximum number of queued tasks per flusher worker thread (`DEFAULT_FLUSH_QUEUE_CAPACITY`
+    /// is `usize::MAX`, delegating memory backpressure to `MemoryManager`).
     pub queue_capacity: usize,
     /// Maximum number of recycled [`FlushBuffer`] containers retained in the pool (bounded).
     pub buffer_pool_capacity: usize,
@@ -4667,6 +4696,125 @@ mod tests {
         assert_eq!(flusher.last_begin_flush_time(0), Some(-1));
         assert_eq!(flusher.pending_tasks(), 0);
 
+        flusher.stop();
+    }
+
+    #[test]
+    fn test_local_flusher_default_queue_accepts_burst_beyond_1024_without_blocking() {
+        let conf = CelebornConf::new();
+        let source = make_worker_source(&conf);
+        let flusher = LocalFlusher::new(
+            source,
+            empty_device_monitor(),
+            1,
+            8,
+            "/mnt/default-burst",
+            StorageType::Ssd,
+            None,
+            4096,
+        );
+        assert_eq!(flusher.queue_capacity(), DEFAULT_FLUSH_QUEUE_CAPACITY);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let notifier = Arc::new(FlushNotifier::new());
+
+        // Block the single worker thread so subsequent tasks accumulate in the queue.
+        notifier.inc_pending_flushes();
+        let blocker = BlockingFlushTask {
+            buffer: FlushBuffer::from(Bytes::from_static(b"b")),
+            notifier: Arc::clone(&notifier),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            fail: false,
+        };
+        assert!(flusher.add_task(Box::new(blocker), Duration::from_secs(1), 0));
+        entered.wait();
+
+        // Enqueue 1,500 tasks (> old 1,024 ceiling) with Duration::ZERO timeout: must never block.
+        let burst = 1_500usize;
+        for _ in 0..burst {
+            notifier.inc_pending_flushes();
+            let t = FailingFlushTask {
+                buffer: FlushBuffer::from(Bytes::from_static(b"x")),
+                notifier: Arc::clone(&notifier),
+                ran: Arc::new(AtomicBool::new(false)),
+                error_msg: None,
+            };
+            assert!(flusher.add_task(Box::new(t), Duration::ZERO, 0));
+        }
+        assert_eq!(flusher.queue_size(0), Some(burst));
+
+        release.wait();
+        assert!(notifier.wait_and_check(Duration::from_secs(5)).unwrap());
+        assert_eq!(flusher.pending_tasks(), 0);
+        flusher.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_bounded_flusher_offer_does_not_starve_tokio_multithread_runtime() {
+        let conf = CelebornConf::new();
+        let source = make_worker_source(&conf);
+        let flusher = Arc::new(LocalFlusher::with_options(
+            source,
+            empty_device_monitor(),
+            1,
+            8,
+            "/mnt/tokio-no-starve",
+            StorageType::Ssd,
+            None,
+            4096,
+            FlusherOptions {
+                queue_capacity: 1,
+                buffer_pool_capacity: 4,
+                memory_manager: None,
+                consume_observer: None,
+            },
+        ));
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let notifier = Arc::new(FlushNotifier::new());
+
+        notifier.inc_pending_flushes();
+        let t1 = BlockingFlushTask {
+            buffer: FlushBuffer::from(Bytes::from_static(b"t1")),
+            notifier: Arc::clone(&notifier),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            fail: false,
+        };
+        assert!(flusher.add_task(Box::new(t1), Duration::from_secs(1), 0));
+        entered.wait();
+
+        notifier.inc_pending_flushes();
+        let t2 = FailingFlushTask {
+            buffer: FlushBuffer::from(Bytes::from_static(b"t2")),
+            notifier: Arc::clone(&notifier),
+            ran: Arc::new(AtomicBool::new(false)),
+            error_msg: None,
+        };
+        assert!(flusher.add_task(Box::new(t2), Duration::from_secs(1), 0));
+
+        // Spawn a sibling task on this 1-worker Tokio runtime that unblocks t1 after 30 ms.
+        // Without `block_in_place`, offering t3 on the single Tokio worker would starve the
+        // sibling task and time out; with `block_in_place`, the sibling runs and t3 succeeds.
+        let release_clone = Arc::clone(&release);
+        let unblocker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            release_clone.wait();
+        });
+
+        notifier.inc_pending_flushes();
+        let t3 = FailingFlushTask {
+            buffer: FlushBuffer::from(Bytes::from_static(b"t3")),
+            notifier: Arc::clone(&notifier),
+            ran: Arc::new(AtomicBool::new(false)),
+            error_msg: None,
+        };
+        assert!(flusher.add_task(Box::new(t3), Duration::from_secs(2), 0));
+        unblocker.await.unwrap();
+        assert!(notifier.wait_and_check(Duration::from_secs(5)).unwrap());
         flusher.stop();
     }
 
