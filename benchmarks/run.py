@@ -709,8 +709,14 @@ def percentile(values: list[float], p: float) -> float:
     if not values:
         return 0.0
     s = sorted(values)
-    idx = min(len(s) - 1, max(0, math.ceil(p * len(s)) - 1))
-    return s[idx]
+    if len(s) == 1:
+        return s[0]
+    pos = max(0.0, min(1.0, p)) * (len(s) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return s[lo]
+    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
 
 
 def summary_stats(values: list[float]) -> dict[str, Any]:
@@ -719,14 +725,14 @@ def summary_stats(values: list[float]) -> dict[str, Any]:
     q75 = percentile(s, 0.75)
     return {
         "count": len(s),
-        "median": round(statistics.median(s), 2),
-        "iqr": round(q75 - q25, 2),
-        "p25": round(q25, 2),
-        "p75": round(q75, 2),
-        "mean": round(statistics.mean(s), 2),
-        "min": round(s[0], 2),
-        "max": round(s[-1], 2),
-        "samples": [round(v, 2) for v in values],
+        "median": round(statistics.median(s), 4),
+        "iqr": round(q75 - q25, 4),
+        "p25": round(q25, 4),
+        "p75": round(q75, 4),
+        "mean": round(statistics.mean(s), 4),
+        "min": round(s[0], 4),
+        "max": round(s[-1], 4),
+        "samples": [round(v, 4) for v in values],
     }
 
 
