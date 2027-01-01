@@ -405,9 +405,17 @@ def scrape_prometheus_gauge(http_port: int, metric_name: str) -> float | None:
             body = resp.read().decode("utf-8", errors="replace")
     except Exception:
         return None
+    expected_names = {
+        metric_name,
+        f"metrics_{metric_name}_Value",
+        f"metrics_{metric_name}_Count",
+    }
     for line in body.splitlines():
-        if metric_name in line and not line.startswith("#") and "{" in line and "}" in line:
-            parts = line.split("}", 1)[1].strip().split()
+        if not line or line.startswith("#") or "{" not in line or "}" not in line:
+            continue
+        lhs, rhs = line.split("{", 1)
+        if lhs.strip() in expected_names:
+            parts = rhs.split("}", 1)[1].strip().split()
             if parts:
                 try:
                     return float(parts[0])
@@ -431,9 +439,15 @@ class WorkerResourceMonitor:
     shuffle data, CPU utilization, and JVM GC pause statistics.
     """
 
-    def __init__(self, workers: list[dict[str, Any]], interval_s: float = 0.1) -> None:
+    def __init__(
+        self,
+        workers: list[dict[str, Any]],
+        interval_s: float = 0.1,
+        track_memory_tier: bool = False,
+    ) -> None:
         self.workers = workers
         self.interval_s = interval_s
+        self.track_memory_tier = track_memory_tier
         self.idle: dict[str, dict[str, float]] = {}
         self.before: dict[str, dict[str, float]] = {}
         self.after: dict[str, dict[str, float]] = {}
@@ -447,6 +461,8 @@ class WorkerResourceMonitor:
         self.samples_phys: dict[str, list[float]] = {w["label"]: [] for w in workers}
         self.total_rss_samples: list[float] = []
         self.total_phys_samples: list[float] = []
+        self.total_mem_storage_samples: list[float] = []
+        self.total_overhead_samples: list[float] = []
         self._phase_lock = threading.Lock()
         self._phase_active_count: dict[str, int] = {}
         self._phase_starts: dict[str, dict[str, dict[str, float]]] = {}
@@ -543,6 +559,12 @@ class WorkerResourceMonitor:
         if alive == len(self.workers):
             self.total_rss_samples.append(tot_rss)
             self.total_phys_samples.append(tot_phys)
+            if self.track_memory_tier:
+                mem_vals = [scrape_memory_storage_bytes(w["ports"]["http"]) for w in self.workers]
+                if all(v is not None for v in mem_vals):
+                    tot_mem = sum(v for v in mem_vals if v is not None)
+                    self.total_mem_storage_samples.append(tot_mem)
+                    self.total_overhead_samples.append(max(0.0, tot_phys - tot_mem))
 
     def _loop(self) -> None:
         self._sample_once()
@@ -556,11 +578,13 @@ class WorkerResourceMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-        self._sample_once()
+        # Snapshot end wall clock and worker CPU before the final sample so any
+        # Prometheus HTTP scrape inside _sample_once() is never charged to measured CPU/wall time.
         self.stop_perf_t = time.perf_counter()
         for w in self.workers:
             if (st := read_proc_stats(w["proc"].pid)) is not None:
                 self.after[w["label"]] = st
+        self._sample_once()
 
     def summarize(
         self,
@@ -600,7 +624,10 @@ class WorkerResourceMonitor:
             total_sys_s += sys_s
             idle_rss = idle.get("rss_bytes", 0.0)
             idle_phys = idle.get("phys_footprint_bytes", 0.0)
-            lifetime_max = a.get("lifetime_max_phys_footprint_bytes", 0.0)
+            rss_list = self.samples_rss[lbl] or [a.get("rss_bytes", 0.0)]
+            phys_list = self.samples_phys[lbl] or [a.get("phys_footprint_bytes", 0.0)]
+            # On Linux /proc lacks a kernel anon-RSS HWM, so ensure lifetime max is at least observed peak.
+            lifetime_max = max(a.get("lifetime_max_phys_footprint_bytes", 0.0), max(phys_list))
             total_idle_rss += idle_rss
             total_idle_phys += idle_phys
             total_lifetime_max_phys += lifetime_max
@@ -620,8 +647,6 @@ class WorkerResourceMonitor:
             total_gc_ms += gc_info["pause_total_ms"]
             max_gc_ms = max(max_gc_ms, gc_info["pause_max_ms"])
 
-            rss_list = self.samples_rss[lbl] or [a.get("rss_bytes", 0.0)]
-            phys_list = self.samples_phys[lbl] or [a.get("phys_footprint_bytes", 0.0)]
             per_worker[lbl] = {
                 "kind": w["kind"],
                 "sample_count": len(rss_list),
@@ -665,9 +690,17 @@ class WorkerResourceMonitor:
 
         peak_phys_mib = round(max(tot_phys_list) / mib, 2)
         live_mem_mib = round(self.live_memory_bytes / mib, 2) if self.live_memory_bytes is not None else None
-        runtime_overhead_mib = (
-            round(max(0.0, peak_phys_mib - live_mem_mib), 2) if live_mem_mib is not None else None
+        peak_mem_mib = (
+            round(max(self.total_mem_storage_samples) / mib, 2)
+            if self.total_mem_storage_samples
+            else live_mem_mib
         )
+        if self.total_overhead_samples:
+            runtime_overhead_mib: float | None = round(max(self.total_overhead_samples) / mib, 2)
+        else:
+            runtime_overhead_mib = (
+                round(max(0.0, peak_phys_mib - live_mem_mib), 2) if live_mem_mib is not None else None
+            )
         evicted_delta = (
             max(0, self.evicted_files_after - self.evicted_files_before)
             if self.evicted_files_before is not None and self.evicted_files_after is not None
@@ -685,6 +718,7 @@ class WorkerResourceMonitor:
             "peak_phys_footprint_mib": peak_phys_mib,
             "lifetime_max_phys_footprint_mib": round(total_lifetime_max_phys / mib, 2),
             "live_memory_storage_mib": live_mem_mib,
+            "peak_memory_storage_mib": peak_mem_mib,
             "runtime_overhead_mib": runtime_overhead_mib,
             "evicted_files": evicted_delta,
             "cpu_user_s": round(total_user_s, 4),
@@ -1342,7 +1376,11 @@ class BenchClientPool:
 
         try:
             if self.has_cold:
-                cold_monitor = WorkerResourceMonitor(warm_monitor.workers, interval_s=warm_monitor.interval_s)
+                cold_monitor = WorkerResourceMonitor(
+                    warm_monitor.workers,
+                    interval_s=warm_monitor.interval_s,
+                    track_memory_tier=warm_monitor.track_memory_tier,
+                )
                 cold_monitor.idle = dict(warm_monitor.idle)
                 cold_monitor.snapshot_evicted_files(after=False)
                 if not defer_overlap:
@@ -1659,7 +1697,11 @@ def run_scenario(
                         for w in workers
                     }
                     time.sleep(0.25)
-                    warm_monitor = WorkerResourceMonitor(workers, interval_s=0.1)
+                    metrics_enabled = worker_props.get("celeborn.metrics.enabled", "true") == "true"
+                    track_mem_tier = metrics_enabled and "MEMORY" in storage_types.upper().split(",")
+                    warm_monitor = WorkerResourceMonitor(
+                        workers, interval_s=0.1, track_memory_tier=track_mem_tier
+                    )
                     warm_monitor.snapshot_idle()
 
                     labels: dict[str, str] = {}
@@ -2000,7 +2042,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Worker Core Cap:** {pin_desc}",
         f"- **Thread / Transport / Metrics Parity:** `tokio_threads={env['tokio_threads_mode']}`, `jvm_io_mode={env['jvm_io_mode']}`, `celeborn.metrics.enabled={metrics_enabled}`, `trials={env['steady_state_trials']}` (alternating order)",
         "- **Driver:** Unchanged Apache Celeborn 0.7.0 JVM `Master`, `LifecycleManager`, and `ShuffleClientImpl` in isolated OS processes",
-        "- **Methodology Notes:** Both workers share identical `worker.properties`, matched core/thread caps, matched direct/off-heap memory budgets (default 2 GiB; 512 MiB JVM heap / 1 GiB off-heap in `memory_pressure`), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, barrier-synchronized multi-client phases, per-phase worker CPU accounting, private memory footprint tracking (`ri_phys_footprint` on macOS, `RssAnon + VmSwap` on Linux) plus runtime overhead above live buffered shuffle data (`Peak Footprint - Live MemTier`), JVM unified GC pause logging (`-Xlog:gc`, representative median trial), fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification.",
+        "- **Methodology Notes:** Both workers share identical `worker.properties`, matched core/thread caps, matched direct/off-heap memory budgets (default 2 GiB; 512 MiB JVM heap / 1 GiB off-heap in `memory_pressure`), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, barrier-synchronized multi-client phases, per-phase worker CPU accounting, private memory footprint tracking (`ri_phys_footprint` on macOS, `RssAnon + VmSwap` on Linux) plus peak paired runtime overhead above live buffered shuffle data (`max(Footprint - MemTier)`), JVM unified GC pause logging (`-Xlog:gc`, representative median trial), fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification.",
         "",
     ]
 
@@ -2142,7 +2184,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| Total CPU Efficiency (CPU-s/GiB wire) | {jcs['cpu_s_per_gib_wire']['median']:.3f} | {rcs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(jcs['cpu_s_per_gib_wire']['median'], rcs['cpu_s_per_gib_wire']['median'])} less | {js['cpu_s_per_gib_wire']['median']:.3f} | {rs['cpu_s_per_gib_wire']['median']:.3f} | {fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} less |",
                 f"| Worker CPU Utilization (% of cap) | {jcs['cpu_util_pct']['median']:.1f}% | {rcs['cpu_util_pct']['median']:.1f}% | - | {js['cpu_util_pct']['median']:.1f}% | {rs['cpu_util_pct']['median']:.1f}% | - |",
                 f"| Peak Phys Footprint (MiB) | {fmt_med_iqr(jcs['peak_phys_footprint_mib'])} | {fmt_med_iqr(rcs['peak_phys_footprint_mib'])} | {fmt_ratio(jcs['peak_phys_footprint_mib']['median'], rcs['peak_phys_footprint_mib']['median'])} lower | {fmt_med_iqr(js['peak_phys_footprint_mib'])} | {fmt_med_iqr(rs['peak_phys_footprint_mib'])} | {fmt_ratio(js['peak_phys_footprint_mib']['median'], rs['peak_phys_footprint_mib']['median'])} lower |",
-                f"| Runtime Overhead (Peak - Live MemTier, MiB) | {_fmt_opt_med_iqr(j_cold_ov)} | {_fmt_opt_med_iqr(r_cold_ov)} | {cold_ov_ratio} | {_fmt_opt_med_iqr(j_warm_ov)} | {_fmt_opt_med_iqr(r_warm_ov)} | {warm_ov_ratio} |",
+                f"| Peak Runtime Overhead (Footprint - MemTier, MiB) | {_fmt_opt_med_iqr(j_cold_ov)} | {_fmt_opt_med_iqr(r_cold_ov)} | {cold_ov_ratio} | {_fmt_opt_med_iqr(j_warm_ov)} | {_fmt_opt_med_iqr(r_warm_ov)} | {warm_ov_ratio} |",
                 f"| Peak RSS (MiB) | {fmt_med_iqr(jcs['peak_rss_mib'])} | {fmt_med_iqr(rcs['peak_rss_mib'])} | {fmt_ratio(jcs['peak_rss_mib']['median'], rcs['peak_rss_mib']['median'])} lower | {fmt_med_iqr(js['peak_rss_mib'])} | {fmt_med_iqr(rs['peak_rss_mib'])} | {fmt_ratio(js['peak_rss_mib']['median'], rs['peak_rss_mib']['median'])} lower |",
                 f"| GC Pauses (count / total / max) | {fmt_gc(j_cold_gc)} | 0 | - | {fmt_gc(jr.get('gc'))} | 0 | - |",
                 "",
