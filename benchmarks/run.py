@@ -577,9 +577,12 @@ class WorkerResourceMonitor:
         pushed_wire_gib = pushed_wire_bytes / gib if pushed_wire_bytes > 0 else 0.0
         fetched_gib = fetched_bytes / gib if fetched_bytes > 0 else 0.0
 
-        measured_wall_s = wall_seconds
-        if measured_wall_s is None and self.start_perf_t is not None and self.stop_perf_t is not None:
+        # Always use the monitor's own [start_perf_t, stop_perf_t] window for cpu_util_pct so
+        # numerator (total_cpu_s) and denominator (measured_wall_s) cover the exact same interval.
+        if self.start_perf_t is not None and self.stop_perf_t is not None:
             measured_wall_s = max(0.0, self.stop_perf_t - self.start_perf_t)
+        else:
+            measured_wall_s = wall_seconds
 
         per_worker: dict[str, Any] = {}
         total_user_s = total_sys_s = 0.0
