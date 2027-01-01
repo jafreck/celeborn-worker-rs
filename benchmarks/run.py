@@ -95,7 +95,7 @@ SHARED_WORKER_TUNING_BASE = {
     "celeborn.metrics.conf.*.sink.prometheusServlet.class": "org.apache.celeborn.common.metrics.sink.PrometheusServlet",
     "celeborn.port.maxRetry": "0",
     "celeborn.worker.register.timeout": "60s",
-    "celeborn.worker.heartbeat.timeout": "120s",
+    "celeborn.worker.heartbeat.timeout": "2s",
     "celeborn.worker.directMemoryRatioToPauseReceive": "0.85",
     "celeborn.worker.directMemoryRatioToPauseReplicate": "0.95",
     "celeborn.worker.directMemoryRatioToResume": "0.50",
@@ -1054,6 +1054,58 @@ def stop_worker(worker: dict[str, Any]) -> None:
         pass
 
 
+def wait_workers_cleaned(
+    workers: list[dict[str, Any]],
+    control_port: int,
+    metrics_enabled: bool = True,
+    timeout_s: float = 15.0,
+) -> None:
+    """Waits until unregistered shuffles are removed from Master and evicted from
+    every worker's disk and memory storage via HeartbeatFromWorker."""
+    deadline = time.monotonic() + timeout_s
+    master_cleared_at: float | None = None
+    last_state = ""
+    while time.monotonic() < deadline:
+        shuffles_left = int(http_json(f"http://127.0.0.1:{control_port}/shuffles-count", timeout=5.0).get("count", 0))
+        if shuffles_left > 0:
+            last_state = f"master_shuffles={shuffles_left}"
+            time.sleep(0.05)
+            continue
+        if master_cleared_at is None:
+            master_cleared_at = time.monotonic()
+
+        all_clean = True
+        details: list[str] = []
+        for w in workers:
+            if w["proc"].poll() is not None:
+                raise RuntimeError(
+                    f"Worker {w['label']} ({w['kind']}) exited while waiting for shuffle cleanup "
+                    f"(rc={w['proc'].returncode})"
+                )
+            b, f = directory_size_bytes(w["storage_dir"])
+            if b > 0 or f > 0:
+                all_clean = False
+                details.append(f"{w['label']}:disk={b}B/{f}f")
+            if metrics_enabled:
+                mem = scrape_memory_storage_bytes(w["ports"]["http"])
+                if mem is None:
+                    all_clean = False
+                    details.append(f"{w['label']}:mem=unavailable")
+                elif mem > 0.0:
+                    all_clean = False
+                    details.append(f"{w['label']}:mem={mem:.0f}B")
+        if all_clean:
+            # Without Prometheus metrics, give at least one 500ms worker heartbeat cycle after Master clears
+            # so memory-only tiers finish processing expiredShuffleKeys.
+            if not metrics_enabled and (time.monotonic() - master_cleared_at) < 0.75:
+                time.sleep(0.05)
+                continue
+            return
+        last_state = ", ".join(details)
+        time.sleep(0.05)
+    raise TimeoutError(f"Timed out waiting for workers to clean expired shuffles ({last_state})")
+
+
 def _compute_latency_percentiles(samples_ns: list[int]) -> dict[str, Any]:
     if not samples_ns:
         return {"count": 0}
@@ -1319,6 +1371,8 @@ class BenchClientPool:
         labels: dict[str, str],
         trial_dir: Path,
         trial_tag: str,
+        control_port: int,
+        metrics_enabled: bool = True,
         on_measure_done: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any], dict[str, Any], dict[str, Any]]:
         cold_lat_paths = [trial_dir / f"lat-cold-{trial_tag}-c{i}.bin" for i in range(self.num_clients)] if self.num_clients > 1 else []
@@ -1357,9 +1411,13 @@ class BenchClientPool:
                 cold_monitor.snapshot_live_memory_bytes()
                 cold_monitor.snapshot_evicted_files(after=True)
                 cold_data = _aggregate_client_phase_results(cold_raw, cold_lat_paths, cold_monitor.phase_wall_s, self.mode)
+                self._send_per_client(lambda _i: "CLEANUP_PENDING\n")
+                self._wait_all("cleanup_pending_done")
+                wait_workers_cleaned(warm_monitor.workers, control_port, metrics_enabled=metrics_enabled)
 
             self._send_per_client(_cmd("RUN_WARMUP", []))
             warmup_data = _aggregate_client_phase_results(self._wait_all("warmup_done"), [], {}, self.mode)
+            wait_workers_cleaned(warm_monitor.workers, control_port, metrics_enabled=metrics_enabled)
 
             warm_monitor.snapshot_evicted_files(after=False)
             if not defer_overlap:
@@ -1377,6 +1435,8 @@ class BenchClientPool:
                 on_measure_done(measure_data)
             warm_monitor.snapshot_live_memory_bytes()
             warm_monitor.snapshot_evicted_files(after=True)
+            self._send_per_client(lambda _i: "CLEANUP_PENDING\n")
+            self._wait_all("cleanup_pending_done")
         finally:
             if active_monitor is not None:
                 active_monitor.stop_measured()
@@ -1706,6 +1766,8 @@ def run_scenario(
                             labels=labels,
                             trial_dir=run_dir,
                             trial_tag=f"{name}-{topo_name}-t{trial_idx}",
+                            control_port=control_port,
+                            metrics_enabled=worker_props.get("celeborn.metrics.enabled", "true") == "true",
                             on_measure_done=_verify_disk_before_cleanup,
                         )
                     except Exception as exc:

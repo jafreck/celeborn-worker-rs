@@ -198,6 +198,12 @@ final class InstrumentedShuffleClient(
     pushStates.computeIfAbsent(mapKey, _ => new InstrumentedPushState(conf, recorder))
   }
 
+  override def cleanupShuffle(shuffleId: Int): Boolean = {
+    val prefix = s"$shuffleId-"
+    pushStates.keySet().removeIf(_.startsWith(prefix))
+    super.cleanupShuffle(shuffleId)
+  }
+
   def awaitMapperInFlight(shuffleId: Int, mapId: Int, attemptId: Int, timeoutMs: Long): Unit = {
     val mapKey = s"$shuffleId-$mapId-$attemptId"
     pushStates.get(mapKey) match {
@@ -453,6 +459,11 @@ object BenchMaster {
       sendJson(exchange, 200, JsonUtil.obj("cleared" -> true))
     }
 
+    route("/shuffles-count") { exchange =>
+      val total = master.statusSystem.registeredAppAndShuffles.values().asScala.map(_.size()).sum
+      sendJson(exchange, 200, JsonUtil.obj("count" -> total))
+    }
+
     route("/shutdown") { exchange =>
       sendJson(exchange, 200, JsonUtil.obj("shuttingDown" -> true))
       shutdownLatch.countDown()
@@ -569,6 +580,7 @@ object BenchClient {
       .set(CelebornConf.CLIENT_SHUFFLE_INTEGRITY_CHECK_ENABLED.key, "false")
       .set("celeborn.client.push.excludeWorkerOnFailure.enabled", "false")
       .set("celeborn.client.fetch.excludeWorkerOnFailure.enabled", "false")
+      .set("celeborn.client.shuffle.expired.checkInterval", "100ms")
       .set("celeborn.data.io.numConnectionsPerPeer", connectionsPerPeer.toString)
       .set("celeborn.push.io.threads", ioThreads.toString)
       .set("celeborn.fetch.io.threads", ioThreads.toString)
@@ -589,8 +601,13 @@ object BenchClient {
     val shuffleCounter = new AtomicInteger(1)
     var uncleanedShuffleId = -1
 
+    def cleanupShuffleFull(shuffleId: Int): Unit = {
+      try { shuffleClient.cleanupShuffle(shuffleId) } catch { case _: Throwable => () }
+      try { lifecycleManager.unregisterShuffle(shuffleId) } catch { case _: Throwable => () }
+    }
+
     def cleanupPending(): Unit = if (uncleanedShuffleId > 0) {
-      try { shuffleClient.cleanupShuffle(uncleanedShuffleId) } catch { case _: Throwable => () }
+      cleanupShuffleFull(uncleanedShuffleId)
       uncleanedShuffleId = -1
     }
 
@@ -622,15 +639,15 @@ object BenchClient {
         val result = if (mode == "map_partition") {
           runMapPartitionPhase(
             appId, shuffleClient, recorder, phaseCfg, shuffleCounter,
-            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn)
+            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn, cleanupShuffleFull)
         } else if (mode == "mixed_rw") {
           runMixedRwPhase(
             shuffleClient, recorder, phaseCfg, shuffleCounter,
-            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn)
+            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn, cleanupShuffleFull)
         } else {
           runReducePhase(
             shuffleClient, recorder, phaseCfg, shuffleCounter,
-            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn)
+            workerLabels.toMap, recordLatency, cleanupFinal, barrierFn, cleanupShuffleFull)
         }
         if (!cleanupFinal) uncleanedShuffleId = shuffleCounter.get() - 1
         if (recordLatency && samplesDumpPath.nonEmpty) {
@@ -676,13 +693,16 @@ object BenchClient {
         } else if (line.equalsIgnoreCase("QUIT") || line.equalsIgnoreCase("DONE")) {
           cleanupPending()
           running = false
+        } else if (line.equalsIgnoreCase("CLEANUP_PENDING")) {
+          cleanupPending()
+          JsonUtil.emitEvent("cleanup_pending_done", JsonUtil.obj("ok" -> true))
         } else if (line.startsWith("RUN_COLD")) {
           cleanupPending()
           val (sp, sync) = applyCmdArgs(line.substring("RUN_COLD".length).trim)
           if (coldCfg == null) throw new IllegalStateException("Received RUN_COLD without cold phase config")
           JsonUtil.emitEvent(
             "cold_done",
-            runPhase(coldCfg, recordLatency = true, cleanupFinal = true, samplesDumpPath = sp, syncPhases = sync))
+            runPhase(coldCfg, recordLatency = true, cleanupFinal = false, samplesDumpPath = sp, syncPhases = sync))
         } else if (line.startsWith("RUN_WARMUP")) {
           cleanupPending()
           applyCmdArgs(line.substring("RUN_WARMUP".length).trim)
@@ -709,7 +729,7 @@ object BenchClient {
   }
 
   private def cleanupIteration(
-      shuffleClient: InstrumentedShuffleClient,
+      cleanupFn: Int => Unit,
       shuffleId: Int,
       iter: Int,
       iterations: Int,
@@ -717,7 +737,7 @@ object BenchClient {
       recordLatency: Boolean): Unit = {
     if (cleanupFinal || iter + 1 < iterations) {
       emitPhaseBoundary("cleanup_start", recordLatency)
-      try { shuffleClient.cleanupShuffle(shuffleId) } catch { case _: Throwable => () }
+      cleanupFn(shuffleId)
       emitPhaseBoundary("cleanup_end", recordLatency)
     }
   }
@@ -942,7 +962,8 @@ object BenchClient {
       workerLabels: Map[String, String],
       recordLatency: Boolean,
       cleanupFinal: Boolean,
-      barrierFn: String => Unit): java.util.Map[String, AnyRef] = {
+      barrierFn: String => Unit,
+      cleanupFn: Int => Unit): java.util.Map[String, AnyRef] = {
     val numPartitions = intOpt(phaseCfg, "numPartitions", 8)
     val numMappers = intOpt(phaseCfg, "numMappers", 4)
     val numReducers = intOpt(phaseCfg, "numReducers", 4)
@@ -981,7 +1002,7 @@ object BenchClient {
         totalFillNanos += iterFillNanos
         totalVerifyNanos += iterVerifyNanos
         totalRecordsVerified += iterVerified
-        cleanupIteration(shuffleClient, shuffleId, iter, iterations, cleanupFinal, recordLatency)
+        cleanupIteration(cleanupFn, shuffleId, iter, iterations, cleanupFinal, recordLatency)
         if (recordLatency && (cleanupFinal || iter + 1 < iterations)) barrierFn("after_cleanup")
       }
     } finally {
@@ -1016,7 +1037,8 @@ object BenchClient {
       workerLabels: Map[String, String],
       recordLatency: Boolean,
       cleanupFinal: Boolean,
-      barrierFn: String => Unit): java.util.Map[String, AnyRef] = {
+      barrierFn: String => Unit,
+      cleanupFn: Int => Unit): java.util.Map[String, AnyRef] = {
     val numPartitions = intOpt(phaseCfg, "numPartitions", 16)
     val numMappers = intOpt(phaseCfg, "numMappers", 4)
     val numReducers = intOpt(phaseCfg, "numReducers", 4)
@@ -1064,7 +1086,7 @@ object BenchClient {
               recordsPerMapperPerPartition, recordSize, emitBoundaries = false)
             fetched += b; verified += v; verifyNanos += vn; fetchNanos += fn
           }
-          try { shuffleClient.cleanupShuffle(fetchTargetId) } catch { case _: Throwable => () }
+          cleanupFn(fetchTargetId)
           (fetched, verified, verifyNanos, fetchNanos)
         }
         val (iterPushed, iterFillNanos, iterPushNanos, iterCommitNanos) = writerF.get()
@@ -1094,7 +1116,7 @@ object BenchClient {
         throw new IllegalStateException(s"Mixed RW final drain mismatch: got $drainBytes expected $primeBytes")
       }
       if (cleanupFinal) {
-        try { shuffleClient.cleanupShuffle(prevShuffleId) } catch { case _: Throwable => () }
+        cleanupFn(prevShuffleId)
       }
     } finally {
       coordPool.shutdownNow(); pushPool.shutdownNow(); fetchPool.shutdownNow()
@@ -1135,7 +1157,8 @@ object BenchClient {
       workerLabels: Map[String, String],
       recordLatency: Boolean,
       cleanupFinal: Boolean,
-      barrierFn: String => Unit): java.util.Map[String, AnyRef] = {
+      barrierFn: String => Unit,
+      cleanupFn: Int => Unit): java.util.Map[String, AnyRef] = {
     val numMapPartitions = intOpt(phaseCfg, "numMapPartitions", 4)
     val recordsPerPartition = intOpt(phaseCfg, "recordsPerPartition", 64)
     val recordSize = intOpt(phaseCfg, "recordSize", 32768)
@@ -1429,7 +1452,7 @@ object BenchClient {
         totalVerifyNanos += iterVerifyNanos
         totalRecordsVerified += iterVerified
 
-        cleanupIteration(shuffleClient, shuffleId, iter, iterations, cleanupFinal, recordLatency)
+        cleanupIteration(cleanupFn, shuffleId, iter, iterations, cleanupFinal, recordLatency)
         if (recordLatency && (cleanupFinal || iter + 1 < iterations)) barrierFn("after_cleanup")
       }
     } finally {
