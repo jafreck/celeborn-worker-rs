@@ -844,10 +844,13 @@ object BenchClient {
     emitPhaseBoundary("push_end", emitBoundaries)
     if (emitBoundaries) barrierFn("after_push")
 
-    // Phase B: Commit (mapperEnd across all mappers)
+    // Phase B: Commit (mapperEnd across all mappers + synchronous StageEnd/CommitFiles barrier)
     emitPhaseBoundary("commit_start", emitBoundaries)
     val commitStart = System.nanoTime()
     (0 until numMappers).map(mapId => submit(pool)(shuffleClient.mapperEnd(shuffleId, mapId, attemptId, numMappers, numPartitions))).foreach(_.get())
+    // LifecycleManager.handleMapperEnd triggers StageEnd/CommitFiles asynchronously; block on
+    // updateFileGroup here so worker CommitFiles latency and CPU are attributed to Commit, not Fetch.
+    shuffleClient.updateFileGroup(shuffleId, 0, false)
     val commitEnd = System.nanoTime()
     emitPhaseBoundary("commit_end", emitBoundaries)
     if (emitBoundaries) barrierFn("after_commit")
