@@ -4,7 +4,7 @@ Reproducible, apples-to-apples performance benchmarks comparing `celeborn-worker
 
 ## Methodology & Fairness Guarantees
 
-- **Identical Master & Client:** Both workers are driven by the exact same unchanged Apache Celeborn 0.7.0 JVM `Master`, `LifecycleManager`, and `ShuffleClientImpl` running in separate OS processes.
+- **Identical Master & Client:** Both workers are driven by the exact same unchanged Apache Celeborn 0.7.0 JVM `Master`, `LifecycleManager`, and `ShuffleClientImpl` running in separate OS processes (except `map_partition` credit-stream fetch, which uses a shared custom `BenchFrameSocket` client because Celeborn's credit-stream reader lives in `client-flink`).
 - **Global 2-Core Worker Cap (Default) & Thread Parity:** By default (`--worker-cores 2`), each worker process is configured with a matched **2-thread / 2-core budget** so the worker saturates cleanly without saturating a multi-core host machine:
   - **JVM Worker:** `-XX:ActiveProcessorCount=2 -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1` plus `2` push/fetch/replicate/RPC I/O threads and `2` flusher threads; default memory `-Xms512m -Xmx2g -XX:MaxDirectMemorySize=2g -Dio.netty.tryReflectionSetAccessible=true -Dio.netty.allocator.type=pooled` (`-Xms256m -Xmx512m -XX:MaxDirectMemorySize=1g` in `memory_pressure`); unified GC pause logging via `-Xlog:gc`.
   - **Rust Worker:** `target/release/celeborn-worker` with `TOKIO_WORKER_THREADS=2` (default `--tokio-threads match`), `2` flusher threads, `CELEBORN_WORKER_OFFHEAP_MEMORY=2g` (`1g` in `memory_pressure`), and `RUST_LOG=warn`.
@@ -29,7 +29,7 @@ Reproducible, apples-to-apples performance benchmarks comparing `celeborn-worker
 1. **`cold_start`**: Process spawn to registered & available in Master `availableWorkers` (7 alternating runs in full mode, 2 in smoke mode) + post-registration idle RSS.
 2. **`reduce_memory`**: Single-worker reduce shuffle on the `MEMORY,HDD` storage tier with **3 parallel `BenchClient` processes** (384 MiB pushed + 384 MiB fetched in full mode; asserts 0 disk bytes written).
 3. **`reduce_disk`**: Single-worker sustained local-disk reduce shuffle (`ShuffleClientImpl.pushData`, 3 x 1 GiB logical = 6 GiB wire in full mode) with per-phase Push/Fetch CPU efficiency and RSS/footprint tracking.
-4. **`map_partition`**: Single-worker map-partition push (`PUSH_DATA_HAND_SHAKE` / `REGION_START` / pipelined `PushData` / `REGION_FINISH` / `mapPartitionMapperEnd`) + credit-stream fetch (`OPEN_STREAM` / `ReadData` / `READ_ADD_CREDIT`).
+4. **`map_partition`**: Single-worker map-partition push (`PUSH_DATA_HAND_SHAKE` / `REGION_START` / pipelined `PushData` via Celeborn's `TransportClient` with pooled frame buffers / `REGION_FINISH` / `mapPartitionMapperEnd`) + credit-stream fetch (`OPEN_STREAM` / `ReadData` / `READ_ADD_CREDIT` via `BenchFrameSocket`).
 5. **`replicated_push`**: 2-worker replicated push (`pushReplicateEnabled=true`, 2 x 1 GiB logical = 4 GiB pushed across primary + replica + 2 GiB fetched = 6 GiB wire in full mode) comparing `jvm_to_jvm`, `rust_to_rust`, and bidirectional `mixed_interop` (`JVM Primary -> Rust Replica` and `Rust Primary -> JVM Replica`).
 
 ### Scale & Stress Profile (`--profile scale`)
