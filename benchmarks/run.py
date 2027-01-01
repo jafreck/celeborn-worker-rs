@@ -1467,6 +1467,18 @@ def _summarize_phase_trials(
         vals = [v for t in trials if (v := extract(t[measured_key], t[resources_key])) is not None]
         if vals:
             out[name] = summary_stats(vals)
+    gc_entries = [t[resources_key].get("gc") for t in trials if t[resources_key].get("gc") is not None]
+    if gc_entries:
+        med_tot = statistics.median(float(g.get("pause_total_ms", 0.0)) for g in gc_entries)
+        rep_gc = min(
+            gc_entries,
+            key=lambda g: (
+                abs(float(g.get("pause_total_ms", 0.0)) - med_tot),
+                int(g.get("pause_count", 0)),
+                float(g.get("pause_max_ms", 0.0)),
+            ),
+        )
+        out["gc_median_trial"] = dict(rep_gc)
     return out
 
 
@@ -1930,6 +1942,8 @@ def fmt_med_iqr(stats: dict[str, Any], decimals: int = 1) -> str:
 def fmt_gc(gc_or_summary: dict[str, Any] | None) -> str:
     if not gc_or_summary:
         return "0"
+    if "gc_median_trial" in gc_or_summary:
+        gc_or_summary = gc_or_summary["gc_median_trial"]
     if "pause_count" in gc_or_summary:
         cnt = int(gc_or_summary.get("pause_count", 0))
         if cnt == 0:
@@ -1938,12 +1952,15 @@ def fmt_gc(gc_or_summary: dict[str, Any] | None) -> str:
         mx = float(gc_or_summary.get("pause_max_ms", 0.0))
         full = int(gc_or_summary.get("full_gc_count", 0))
     else:
-        cnt = int(round(gc_or_summary.get("gc_pause_count", {}).get("median", 0.0)))
+        raw_cnt = float(gc_or_summary.get("gc_pause_count", {}).get("median", 0.0))
+        cnt = int(math.floor(raw_cnt + 0.5))
         if cnt == 0:
             return "0"
         tot = float(gc_or_summary.get("gc_pause_total_ms", {}).get("median", 0.0))
         mx = float(gc_or_summary.get("gc_pause_max_ms", {}).get("median", 0.0))
-        full = int(round(gc_or_summary.get("gc_full_count", {}).get("median", 0.0)))
+        if cnt == 1:
+            mx = tot
+        full = int(math.floor(float(gc_or_summary.get("gc_full_count", {}).get("median", 0.0)) + 0.5))
     full_s = f", {full} full" if full > 0 else ""
     return f"{cnt} ({tot:.1f}ms / max {mx:.1f}ms{full_s})"
 
@@ -2000,7 +2017,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Worker Core Cap:** {pin_desc}",
         f"- **Thread / Transport / Metrics Parity:** `tokio_threads={env['tokio_threads_mode']}`, `jvm_io_mode={env['jvm_io_mode']}`, `celeborn.metrics.enabled={metrics_enabled}`, `trials={env['steady_state_trials']}` (alternating order)",
         "- **Driver:** Unchanged Apache Celeborn 0.7.0 JVM `Master`, `LifecycleManager`, and `ShuffleClientImpl` in isolated OS processes",
-        "- **Methodology Notes:** Both workers share identical `worker.properties`, matched core/thread caps, matched direct/off-heap memory budgets (default 2 GiB; 512 MiB JVM heap / 1 GiB off-heap in `memory_pressure`), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, barrier-synchronized multi-client phases, per-phase worker CPU accounting, private memory footprint tracking (`ri_phys_footprint` on macOS, `RssAnon + VmSwap` on Linux) plus runtime overhead above live buffered shuffle data (`Peak Footprint - Live MemTier`), JVM unified GC pause logging (`-Xlog:gc`, representative median trial), fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification.",
+        "- **Methodology Notes:** Both workers share identical `worker.properties`, matched core/thread caps, matched direct/off-heap memory budgets (default 2 GiB; 512 MiB JVM heap / 1 GiB off-heap in `memory_pressure`), WARN-level logging, pre-warmed client isolation before the Cold pass, explicit C2-JIT warmup passes excluded from timing, barrier-synchronized multi-client phases, per-phase worker CPU accounting, private memory footprint tracking (`ri_phys_footprint` on macOS, `RssAnon + VmSwap` on Linux) plus runtime overhead above live buffered shuffle data (`Peak Footprint - Live MemTier`), JVM unified GC pause logging (`-Xlog:gc`, median-total-pause trial), fresh temp storage dirs per trial, and 100% per-record CRC32 + exact-once BitSet verification.",
         "",
     ]
 
@@ -2044,7 +2061,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| {label} | {jp} / {jf} | {rp} / {rf} | {j99} vs {r99} | "
                 f"{jfp} vs {rfp} | {jcpu} vs {rcpu} "
                 f"({fmt_ratio(js['cpu_s_per_gib_wire']['median'], rs['cpu_s_per_gib_wire']['median'])} less) | "
-                f"{fmt_gc(jvm_rec['resources'].get('gc'))} |"
+                f"{fmt_gc(js)} |"
             )
 
         for key, _ in present_singles:
@@ -2080,7 +2097,6 @@ def render_markdown(report: dict[str, Any]) -> str:
         jm, jr, js = sc["jvm"]["measured"], sc["jvm"]["resources"], sc["jvm"]["summary"]
         rm, rr, rs = sc["rust"]["measured"], sc["rust"]["resources"], sc["rust"]["summary"]
         jcs, rcs = sc["jvm"].get("cold_summary"), sc["rust"].get("cold_summary")
-        j_cold_gc = (sc["jvm"].get("cold_resources") or {}).get("gc")
         push_mib = jm["bytesPushed"] / (1024.0 * 1024.0)
         fetch_mib = jm["bytesFetched"] / (1024.0 * 1024.0)
         tokio_lbl = sc.get("rust_tokio_threads") or "auto"
@@ -2144,12 +2160,12 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| Peak Phys Footprint (MiB) | {fmt_med_iqr(jcs['peak_phys_footprint_mib'])} | {fmt_med_iqr(rcs['peak_phys_footprint_mib'])} | {fmt_ratio(jcs['peak_phys_footprint_mib']['median'], rcs['peak_phys_footprint_mib']['median'])} lower | {fmt_med_iqr(js['peak_phys_footprint_mib'])} | {fmt_med_iqr(rs['peak_phys_footprint_mib'])} | {fmt_ratio(js['peak_phys_footprint_mib']['median'], rs['peak_phys_footprint_mib']['median'])} lower |",
                 f"| Runtime Overhead (Peak - Live MemTier, MiB) | {_fmt_opt_med_iqr(j_cold_ov)} | {_fmt_opt_med_iqr(r_cold_ov)} | {cold_ov_ratio} | {_fmt_opt_med_iqr(j_warm_ov)} | {_fmt_opt_med_iqr(r_warm_ov)} | {warm_ov_ratio} |",
                 f"| Peak RSS (MiB) | {fmt_med_iqr(jcs['peak_rss_mib'])} | {fmt_med_iqr(rcs['peak_rss_mib'])} | {fmt_ratio(jcs['peak_rss_mib']['median'], rcs['peak_rss_mib']['median'])} lower | {fmt_med_iqr(js['peak_rss_mib'])} | {fmt_med_iqr(rs['peak_rss_mib'])} | {fmt_ratio(js['peak_rss_mib']['median'], rs['peak_rss_mib']['median'])} lower |",
-                f"| GC Pauses (count / total / max) | {fmt_gc(j_cold_gc)} | 0 | - | {fmt_gc(jr.get('gc'))} | 0 | - |",
+                f"| GC Pauses (count / total / max) | {fmt_gc(jcs)} | 0 | - | {fmt_gc(js)} | 0 | - |",
                 "",
                 f"- **Warm Steady-State Details:** Idle Footprint `{js['idle_phys_footprint_mib']['median']:.1f}` vs `{rs['idle_phys_footprint_mib']['median']:.1f} MiB` | "
                 f"Live MemTier `{j_live_s}` vs `{r_live_s} MiB`{evict_note} | "
-                f"Worker CPU `{js['cpu_total_s']['median']:.3f}s` (`{jr['cpu_user_s']:.2f}u+{jr['cpu_sys_s']:.2f}s`) vs "
-                f"`{rs['cpu_total_s']['median']:.3f}s` (`{rr['cpu_user_s']:.2f}u+{rr['cpu_sys_s']:.2f}s`) | "
+                f"Worker CPU median `{js['cpu_total_s']['median']:.3f}s` (rep `{jr['cpu_user_s']:.3f}u+{jr['cpu_sys_s']:.3f}s={jr['cpu_total_s']:.3f}s`) vs "
+                f"`{rs['cpu_total_s']['median']:.3f}s` (rep `{rr['cpu_user_s']:.3f}u+{rr['cpu_sys_s']:.3f}s={rr['cpu_total_s']:.3f}s`) | "
                 f"Disk Written `{sc['jvm'].get('post_run_disk_bytes', 0) / (1024 * 1024):.1f}` vs `{sc['rust'].get('post_run_disk_bytes', 0) / (1024 * 1024):.1f} MiB` | "
                 f"Integrity `{'PASS' if jm['integrityVerified'] and rm['integrityVerified'] else 'FAIL'}`",
                 "",
@@ -2172,7 +2188,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 continue
             t = rep[topo]
             status = "PASS" if t["replica_disk_verified"] and t["measured"]["integrityVerified"] else "FAIL"
-            for phase_label, stats_key, res_key in (("cold", "cold_summary", "cold_resources"), ("warm", "summary", "resources")):
+            for phase_label, stats_key in (("cold", "cold_summary"), ("warm", "summary")):
                 s = t.get(stats_key)
                 if s is None:
                     continue
@@ -2181,12 +2197,11 @@ def render_markdown(report: dict[str, Any]) -> str:
                     if phase_label == "warm"
                     else f"{s['peak_phys_footprint_mib']['median']:.0f}"
                 )
-                gc_dict = (t.get(res_key) or {}).get("gc")
                 lines.append(
                     f"| `{topo}` | {phase_label} | {fmt_med_iqr(s['push_mib_per_sec'])} | {fmt_med_iqr(s['fetch_mib_per_sec'])} | "
                     f"{s['p50_ms']['median']:.2f} | {s['p95_ms']['median']:.2f} | {s['p99_ms']['median']:.2f} | {s['p99_9_ms']['median']:.2f} | "
                     f"{fp_col} | {s['push_cpu_s_per_gib']['median']:.3f} / {s['fetch_cpu_s_per_gib']['median']:.3f} | "
-                    f"{fmt_gc(gc_dict)} | {status} |"
+                    f"{fmt_gc(s)} | {status} |"
                 )
         if "mixed_interop" in rep:
             by_t = rep["mixed_interop"]["measured"]["pushLatency"]["by_target"]
@@ -2326,7 +2341,7 @@ def render_readme_section(report: dict[str, Any]) -> str:
         jcpu, rcpu = _fmt_bold_pair(js["cpu_s_per_gib_wire"]["median"], rs["cpu_s_per_gib_wire"]["median"], 2, lower_is_better=True)
         lines.append(
             f"| {_readme_scenario_label(key, b[key])} | {jp} / {jf} | {rp} / {rf} | {j99} vs {r99} ms | "
-            f"{jfp} vs {rfp} | {jcpu} vs {rcpu} | {fmt_gc(b[key]['jvm']['resources'].get('gc'))} |"
+            f"{jfp} vs {rfp} | {jcpu} vs {rcpu} | {fmt_gc(js)} |"
         )
     if "replicated_push" in b:
         rep = b["replicated_push"]["topologies"]
@@ -2345,17 +2360,23 @@ def render_readme_section(report: dict[str, Any]) -> str:
             jcpu, rcpu = _fmt_bold_pair(js["cpu_s_per_gib_wire"]["median"], rs["cpu_s_per_gib_wire"]["median"], 2, lower_is_better=True)
             lines.append(
                 f"| `replicated_push` (2 workers) | {jp} / {jf} | {rp} / {rf} | {j99} vs {r99} ms | "
-                f"{jfp} vs {rfp} | {jcpu} vs {rcpu} | {fmt_gc(rep['jvm_to_jvm']['resources'].get('gc'))} |"
+                f"{jfp} vs {rfp} | {jcpu} vs {rcpu} | {fmt_gc(js)} |"
             )
         if "mixed_interop" in rep:
             ms = rep["mixed_interop"]["summary"]
             by_t = rep["mixed_interop"]["measured"]["pushLatency"]["by_target"]
-            p99_dirs = " / ".join(f"{by_t[d]['p99_ms']:.2f}" for d in ("jvm_primary_to_rust_replica", "rust_primary_to_jvm_replica") if d in by_t)
-            lines.append(
-                f"| `mixed_interop` (`JVM ↔ Rust`) | — | {ms['push_mib_per_sec']['median']:,.1f} / {ms['fetch_mib_per_sec']['median']:,.1f} | "
-                f"{p99_dirs} ms | {_idle_fp(ms):,.0f}→{ms['peak_phys_footprint_mib']['median']:,.0f} MiB (2w) | "
-                f"{ms['cpu_s_per_gib_wire']['median']:.2f} | {fmt_gc(rep['mixed_interop']['resources'].get('gc'))} |"
+            p99_dirs = " / ".join(
+                f"{by_t[d]['p99_ms']:.2f}"
+                for d in ("jvm_primary_to_rust_replica", "rust_primary_to_jvm_replica")
+                if d in by_t
             )
+            lines += [
+                "",
+                f"**Bidirectional `mixed_interop` (`JVM ↔ Rust`, 2 workers):** "
+                f"Push `{ms['push_mib_per_sec']['median']:,.1f} MiB/s`, Fetch `{ms['fetch_mib_per_sec']['median']:,.1f} MiB/s`, "
+                f"p99 `{p99_dirs} ms` (`JVM→Rust / Rust→JVM`), Footprint `{_idle_fp(ms):,.0f}→{ms['peak_phys_footprint_mib']['median']:,.0f} MiB`, "
+                f"Worker CPU `{ms['cpu_s_per_gib_wire']['median']:.2f} s/GiB`, JVM GC `{fmt_gc(ms)}`.",
+            ]
 
     lines += [
         "",
