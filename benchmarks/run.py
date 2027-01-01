@@ -2808,8 +2808,6 @@ SCENARIO_SPECS: list[dict[str, Any]] = [
             "celeborn.worker.directMemoryRatioForMemoryFileStorage": "0.25",
             "celeborn.worker.directMemoryRatioToPauseReceive": "0.85",
             "celeborn.worker.directMemoryRatioToResume": "0.70",
-            "celeborn.worker.monitor.pinnedMemory.check.enabled": "true",
-            "celeborn.worker.pinnedMemoryRatioToResume": "0.70",
         },
         "assert_eviction": True,
         "jvm_mem": {"xms": "256m", "xmx": "512m", "direct": "1g"},
