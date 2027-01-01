@@ -863,9 +863,16 @@ def write_worker_properties(
     worker_cores: int = DEFAULT_WORKER_CORES,
 ) -> dict[str, str]:
     base_tuning = build_shared_worker_tuning(worker_cores)
+    merged_extra = extra_props or {}
     flusher_threads = int(
-        (extra_props or {}).get("celeborn.worker.flusher.threads", base_tuning["celeborn.worker.flusher.threads"])
+        merged_extra.get("celeborn.worker.flusher.threads", base_tuning["celeborn.worker.flusher.threads"])
     )
+    avail_types = {
+        t.strip().upper()
+        for t in merged_extra.get("celeborn.storage.availableTypes", "HDD").split(",")
+        if t.strip()
+    }
+    disk_type = "SSD" if "SSD" in avail_types else "HDD"
     props = {
         **base_tuning,
         "celeborn.master.endpoints": f"127.0.0.1:{master_port}",
@@ -876,8 +883,8 @@ def write_worker_properties(
         "celeborn.worker.replicate.port": str(ports["replicate"]),
         "celeborn.worker.http.port": str(ports["http"]),
         "celeborn.worker.http.host": "127.0.0.1",
-        "celeborn.worker.storage.dirs": f"{storage_dir}:disktype=SSD:flushthread={flusher_threads}",
-        **(extra_props or {}),
+        "celeborn.worker.storage.dirs": f"{storage_dir}:disktype={disk_type}:flushthread={flusher_threads}",
+        **merged_extra,
     }
     path.write_text("\n".join(f"{k}={v}" for k, v in sorted(props.items())) + "\n", encoding="utf-8")
     return props
