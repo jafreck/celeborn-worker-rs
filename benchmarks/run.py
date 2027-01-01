@@ -2881,6 +2881,7 @@ def main() -> int:
     if args.render_only is not None:
         rep = json.loads(args.render_only.read_text(encoding="utf-8"))
         md_out = (args.out_dir / "report.md") if args.out_dir else (args.render_only.parent / "report.md")
+        md_out.parent.mkdir(parents=True, exist_ok=True)
         md_out.write_text(render_markdown(rep), encoding="utf-8")
         print(f"Wrote Markdown     : {md_out}", flush=True)
         if args.update_readme:
