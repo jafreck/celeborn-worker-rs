@@ -121,15 +121,25 @@ def build_shared_worker_tuning(worker_cores: int) -> dict[str, str]:
     io_threads = worker_cores if worker_cores > 0 else 4
     rpc_threads = min(2, worker_cores) if worker_cores > 0 else 2
     flusher_threads = worker_cores if worker_cores > 0 else 4
+    aux_threads = worker_cores if worker_cores > 0 else 4
     return {
         **SHARED_WORKER_TUNING_BASE,
         "celeborn.worker.push.io.threads": str(io_threads),
         "celeborn.worker.fetch.io.threads": str(io_threads),
         "celeborn.worker.replicate.io.threads": str(io_threads),
         "celeborn.worker.rpc.io.threads": str(rpc_threads),
+        # Celeborn Dispatcher reserves 1 thread for EndpointVerifierMessageLoop when
+        # celeborn.rpc.RpcEndpointVerifier.separate.enabled=true (default), so <2 deadlocks JVM RPC.
+        "celeborn.rpc.dispatcher.threads": str(max(2, rpc_threads)),
         "celeborn.worker.flusher.threads": str(flusher_threads),
         "celeborn.worker.flusher.hdd.threads": str(flusher_threads),
         "celeborn.worker.flusher.ssd.threads": str(flusher_threads),
+        "celeborn.worker.replicate.threads": str(aux_threads),
+        "celeborn.worker.commitFiles.threads": str(aux_threads),
+        "celeborn.worker.clean.threads": str(max(1, min(2, aux_threads))),
+        "celeborn.worker.sortPartition.threads": str(aux_threads),
+        "celeborn.worker.writer.create.parallel.threads": str(aux_threads),
+        "celeborn.worker.bufferStream.threadsPerMountpoint": str(aux_threads),
     }
 
 
