@@ -5,7 +5,7 @@ import java.net.{InetSocketAddress, Socket}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.{Arrays, BitSet}
-import java.util.concurrent.{Callable, ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, Executors, Semaphore, TimeUnit}
+import java.util.concurrent.{ArrayBlockingQueue, Callable, ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import java.util.zip.CRC32
 
@@ -243,20 +243,32 @@ object RecordCodec {
       mapId: Int,
       seq: Int,
       crc: CRC32): Unit = {
-    val recordSize = dst.length
-    putInt(dst, 0, MAGIC)
-    putInt(dst, 4, shuffleId)
-    putInt(dst, 8, partitionId)
-    putInt(dst, 12, mapId)
-    putInt(dst, 16, seq)
+    fillRecordAt(dst, 0, dst.length, basePayload, shuffleId, partitionId, mapId, seq, crc)
+  }
+
+  def fillRecordAt(
+      dst: Array[Byte],
+      offset: Int,
+      recordSize: Int,
+      basePayload: Array[Byte],
+      shuffleId: Int,
+      partitionId: Int,
+      mapId: Int,
+      seq: Int,
+      crc: CRC32): Unit = {
+    putInt(dst, offset, MAGIC)
+    putInt(dst, offset + 4, shuffleId)
+    putInt(dst, offset + 8, partitionId)
+    putInt(dst, offset + 12, mapId)
+    putInt(dst, offset + 16, seq)
     val payloadLen = basePayload.length
-    System.arraycopy(basePayload, 0, dst, HEADER_BYTES, payloadLen)
+    System.arraycopy(basePayload, 0, dst, offset + HEADER_BYTES, payloadLen)
     val salt = (shuffleId * 31 ^ partitionId * 131 ^ mapId * 997 ^ seq * 4099) & 0xff
-    dst(HEADER_BYTES) = (dst(HEADER_BYTES) ^ salt).toByte
-    dst(HEADER_BYTES + payloadLen - 1) = (dst(HEADER_BYTES + payloadLen - 1) ^ ((seq * 17) & 0xff)).toByte
+    dst(offset + HEADER_BYTES) = (dst(offset + HEADER_BYTES) ^ salt).toByte
+    dst(offset + HEADER_BYTES + payloadLen - 1) = (dst(offset + HEADER_BYTES + payloadLen - 1) ^ ((seq * 17) & 0xff)).toByte
     crc.reset()
-    crc.update(dst, 0, recordSize - TRAILER_BYTES)
-    putInt(dst, recordSize - TRAILER_BYTES, crc.getValue.toInt)
+    crc.update(dst, offset, recordSize - TRAILER_BYTES)
+    putInt(dst, offset + recordSize - TRAILER_BYTES, crc.getValue.toInt)
   }
 
   def verifyRecord(
@@ -1174,7 +1186,12 @@ object BenchClient {
         val pushFutures = (0 until concurrency).map { _ =>
           pool.submit(new Callable[(Long, Long)] {
             override def call(): (Long, Long) = {
-              val recBuf = new Array[Byte](recordSize)
+              val bufPool = new ArrayBlockingQueue[Array[Byte]](maxInFlight)
+              var bi = 0
+              while (bi < maxInFlight) {
+                bufPool.put(new Array[Byte](16 + recordSize))
+                bi += 1
+              }
               val crc = new CRC32()
               var pushedBytes = 0L
               var fillNanos = 0L
@@ -1204,22 +1221,22 @@ object BenchClient {
                   new TransportMessage(MessageType.REGION_START, regionStart.toByteArray).toByteBuffer(),
                   60000L)
 
-                val sem = new Semaphore(maxInFlight)
                 val failure = new AtomicReference[Throwable](null)
                 val doneLatch = new CountDownLatch(recordsPerPartition)
                 var seq = 0
                 while (seq < recordsPerPartition) {
-                  if (failure.get() != null) throw new RuntimeException(failure.get())
-                  sem.acquire()
+                  var frameBody: Array[Byte] = null
+                  while (frameBody == null) {
+                    if (failure.get() != null) throw new RuntimeException(failure.get())
+                    frameBody = bufPool.poll(50L, TimeUnit.MILLISECONDS)
+                  }
                   val tf0 = System.nanoTime()
-                  RecordCodec.fillRecord(recBuf, basePayload, shuffleId, p, 0, seq, crc)
-                  fillNanos += (System.nanoTime() - tf0)
-                  val frameBody = new Array[Byte](16 + recordSize)
                   RecordCodec.putInt(frameBody, 0, 0)
                   RecordCodec.putInt(frameBody, 4, attemptId)
                   RecordCodec.putInt(frameBody, 8, seq)
                   RecordCodec.putInt(frameBody, 12, recordSize)
-                  System.arraycopy(recBuf, 0, frameBody, 16, recordSize)
+                  RecordCodec.fillRecordAt(frameBody, 16, recordSize, basePayload, shuffleId, p, 0, seq, crc)
+                  fillNanos += (System.nanoTime() - tf0)
                   val pushData = new PushData(
                     PRIMARY_MODE,
                     shuffleKey,
@@ -1231,12 +1248,11 @@ object BenchClient {
                       if (recordLatency) {
                         recorder.record(targetKey, System.nanoTime() - sendNanos)
                       }
-                      sem.release()
+                      bufPool.offer(frameBody)
                       doneLatch.countDown()
                     }
                     override def onFailure(e: Throwable): Unit = {
                       failure.compareAndSet(null, e)
-                      sem.release()
                       doneLatch.countDown()
                     }
                   })
