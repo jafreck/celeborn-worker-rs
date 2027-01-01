@@ -1360,6 +1360,8 @@ class BenchClientPool:
 
             self._send_per_client(_cmd("RUN_WARMUP", []))
             warmup_data = _aggregate_client_phase_results(self._wait_all("warmup_done"), [], {}, self.mode)
+            # Give JVM background C2 compiler threads a brief quiet window to drain queued compilations.
+            time.sleep(0.3)
 
             warm_monitor.snapshot_evicted_files(after=False)
             if not defer_overlap:
@@ -2681,9 +2683,8 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
             ),
         }
 
-    # Full suite: cold (unwarmed) pass + 12k-24.5k RPC C2 warmup + steady-state pass.
-    # reduce_memory total volume across 3 clients: cold (48 MiB) + 16 KiB warmup (192 MiB, 12,288 RPCs)
-    # + measure (384 MiB) = 624 MiB < 716 MiB (0.35 * 2 GiB), keeping 0 disk spill until post-measure expiry.
+    # Full suite: cold (unwarmed) pass + C2 warmup (>=12k push RPCs and >=6k OpenStream/ChunkFetch RPCs
+    # per worker, followed by full shuffle expiration and JIT settle) + steady-state pass.
     # Multi-client scenarios use 2-3 lightweight client processes to saturate a 2-core worker without saturating the host.
     return {
         "cold_start_runs": 7,
@@ -2691,13 +2692,13 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
         "reduce_memory": _reduce_cfg(
             io_mode, num_clients=3, max_in_flight=128, conns=4, io_threads=2, partitions=8, mappers=4, reducers=4,
             cold={"recordsPerMapperPerPartition": 8, "recordSize": 65536, "iterations": 1},
-            warmup={"recordsPerMapperPerPartition": 32, "recordSize": 16384, "iterations": 4},
+            warmup={"numPartitions": 32, "recordsPerMapperPerPartition": 8, "recordSize": 16384, "iterations": 4, "fetchRepeats": 16},
             measure={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 1},
         ),
         "reduce_disk": _reduce_cfg(
             io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=16, mappers=8, reducers=8,
             cold={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 1},
-            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 2},
+            warmup={"numPartitions": 64, "recordsPerMapperPerPartition": 8, "recordSize": 8192, "iterations": 4, "fetchRepeats": 24},
             measure={"recordsPerMapperPerPartition": 128, "recordSize": 65536, "iterations": 3},
         ),
         "map_partition": _map_cfg(
@@ -2710,7 +2711,7 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
             io_mode, max_in_flight=64, conns=4, io_threads=4, partitions=16, mappers=8, reducers=8,
             replicate=True,
             cold={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 1},
-            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 2},
+            warmup={"numPartitions": 64, "recordsPerMapperPerPartition": 8, "recordSize": 8192, "iterations": 6, "fetchRepeats": 32},
             measure={"recordsPerMapperPerPartition": 128, "recordSize": 65536, "iterations": 2},
         ),
         # 3 client procs x 128 partitions = 384 active partitions, 32 KiB merged wire frames
@@ -2719,16 +2720,16 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
             partitions=128, mappers=4, reducers=4,
             push_api="merge", push_buffer_max_size="32K",
             cold={"recordsPerMapperPerPartition": 32, "recordSize": 4096, "iterations": 1},
-            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 4096, "iterations": 1},
+            warmup={"recordsPerMapperPerPartition": 64, "recordSize": 4096, "iterations": 1, "fetchRepeats": 16},
             measure={"recordsPerMapperPerPartition": 64, "recordSize": 4096, "iterations": 3},
         ),
         # 2 client procs streaming 3 GiB pushed + 3 GiB fetched through a 1 GiB off-heap / 256 MiB memory tier (512 MiB JVM heap);
-        # every partition (>4 MiB) starts in MEMORY and evicts MEMORY->SSD mid-write (0 cold leak into measure).
+        # active partitions exceed the 256 MiB global memory tier cap and evict MEMORY->SSD mid-write.
         "memory_pressure": _reduce_cfg(
             io_mode, num_clients=2, max_in_flight=64, conns=4, io_threads=2,
             partitions=32, mappers=4, reducers=4,
             cold={"recordsPerMapperPerPartition": 32, "recordSize": 65536, "iterations": 1},
-            warmup={"recordsPerMapperPerPartition": 48, "recordSize": 32768, "iterations": 2},
+            warmup={"numPartitions": 128, "recordsPerMapperPerPartition": 12, "recordSize": 32768, "iterations": 2, "fetchRepeats": 12},
             measure={"recordsPerMapperPerPartition": 64, "recordSize": 65536, "iterations": 3},
         ),
         # 3 client procs x 32 partitions (96 active), 32 KiB merged frames, overlapping push(N) + 3x fetch(N-1) (576 MiB push + 1728 MiB fetch)
@@ -2737,7 +2738,7 @@ def build_workload_configs(smoke: bool, io_mode: str) -> dict[str, Any]:
             partitions=32, mappers=4, reducers=4,
             push_api="merge", push_buffer_max_size="32K",
             cold={"recordsPerMapperPerPartition": 32, "recordSize": 8192, "iterations": 1, "fetchRepeats": 3},
-            warmup={"recordsPerMapperPerPartition": 32, "recordSize": 8192, "iterations": 2, "fetchRepeats": 1},
+            warmup={"recordsPerMapperPerPartition": 32, "recordSize": 8192, "iterations": 4, "fetchRepeats": 16},
             measure={"recordsPerMapperPerPartition": 64, "recordSize": 8192, "iterations": 3, "fetchRepeats": 3},
         ),
     }

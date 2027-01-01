@@ -949,6 +949,7 @@ object BenchClient {
     val recordsPerMapperPerPartition = intOpt(phaseCfg, "recordsPerMapperPerPartition", 16)
     val recordSize = intOpt(phaseCfg, "recordSize", 65536)
     val iterations = intOpt(phaseCfg, "iterations", 1)
+    val fetchRepeats = math.max(1, intOpt(phaseCfg, "fetchRepeats", 1))
     val pushApi = strOpt(phaseCfg, "pushApi", "push")
     val useMergeData = pushApi.equalsIgnoreCase("merge")
 
@@ -966,12 +967,24 @@ object BenchClient {
           shuffleClient, pool, shuffleId, 0, numPartitions, numMappers,
           recordsPerMapperPerPartition, recordSize, useMergeData, basePayload,
           workerLabels, placementCounts, emitBoundaries = recordLatency, barrierFn = barrierFn)
-        val (iterFetched, iterVerified, iterVerifyNanos, iterFetchNanos) = executeReduceFetch(
-          shuffleClient, pool, shuffleId, numPartitions, numMappers, numReducers,
-          recordsPerMapperPerPartition, recordSize, emitBoundaries = recordLatency)
+        var iterFetched = 0L
+        var iterVerified = 0L
+        var iterVerifyNanos = 0L
+        var iterFetchNanos = 0L
+        emitPhaseBoundary("fetch_start", recordLatency)
+        for (_ <- 0 until fetchRepeats) {
+          val (fBytes, fVerified, fVerifyNanos, fNanos) = executeReduceFetch(
+            shuffleClient, pool, shuffleId, numPartitions, numMappers, numReducers,
+            recordsPerMapperPerPartition, recordSize, emitBoundaries = false)
+          iterFetched += fBytes
+          iterVerified += fVerified
+          iterVerifyNanos += fVerifyNanos
+          iterFetchNanos += fNanos
+        }
+        emitPhaseBoundary("fetch_end", recordLatency)
         if (recordLatency) barrierFn("after_fetch")
-        if (iterPushed != iterFetched) {
-          throw new IllegalStateException(s"Total pushed ($iterPushed) != fetched ($iterFetched)")
+        if (iterPushed * fetchRepeats != iterFetched) {
+          throw new IllegalStateException(s"Total pushed (${iterPushed}x$fetchRepeats) != fetched ($iterFetched)")
         }
         totalBytesPushed += iterPushed
         totalBytesFetched += iterFetched
