@@ -98,7 +98,7 @@ Options:
 - `--client-procs N` - override the number of parallel `BenchClient` processes across steady-state scenarios
 - `--trials N` - number of interleaved trials per steady-state scenario (default `3` in full mode, `1` in smoke mode)
 - `--tokio-threads match|auto|N` - Rust `TOKIO_WORKER_THREADS` policy (default `match`: matches `--worker-cores`)
-- `--jvm-io-mode NIO|EPOLL` - Netty transport mode for JVM worker/client (default `EPOLL` on Linux, `NIO` on macOS)
+- `--jvm-io-mode NIO|EPOLL|KQUEUE` - Netty transport mode for JVM worker/client (default `EPOLL` on Linux, `KQUEUE` on macOS, `NIO` otherwise)
 - `--disable-metrics` - disable `celeborn.metrics.enabled` on both workers (default: enabled, matching production)
 - `--celeborn-source <path>` - path to built pinned Apache Celeborn 0.7.0 checkout (default `benchmarks/.baseline/celeborn` or `$CELEBORN_SOURCE`)
 - `--rust-bin <path>` - path to `celeborn-worker` binary (default `target/release/celeborn-worker`)

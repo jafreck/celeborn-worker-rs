@@ -577,6 +577,11 @@ object BenchClient {
       clientConf.set("celeborn.data.io.mode", ioMode)
       clientConf.set("celeborn.push.io.mode", ioMode)
       clientConf.set("celeborn.fetch.io.mode", ioMode)
+      clientConf.set("celeborn.rpc.io.mode", ioMode)
+      clientConf.set("celeborn.rpc_service.io.mode", ioMode)
+      clientConf.set("celeborn.rpc_app.io.mode", ioMode)
+      clientConf.set("celeborn.rpc_app_client.io.mode", ioMode)
+      clientConf.set("celeborn.rpc_app_lifecyclemanager.io.mode", ioMode)
     }
     if (mode == "map_partition") {
       clientConf.set("celeborn.client.shuffle.partition.type", "MAP")
