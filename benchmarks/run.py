@@ -113,7 +113,12 @@ RUST_WORKER_ENV = {
 
 
 def default_jvm_io_mode() -> str:
-    return "EPOLL" if platform.system() == "Linux" else "NIO"
+    sys_name = platform.system()
+    if sys_name == "Linux":
+        return "EPOLL"
+    if sys_name == "Darwin":
+        return "KQUEUE"
+    return "NIO"
 
 
 def build_shared_worker_tuning(worker_cores: int) -> dict[str, str]:
@@ -2857,8 +2862,8 @@ def main() -> int:
         help="Rust TOKIO_WORKER_THREADS policy: 'match' (matches --worker-cores), 'auto' (all CPUs), or explicit int",
     )
     parser.add_argument(
-        "--jvm-io-mode", type=str, choices=["NIO", "EPOLL"], default=default_jvm_io_mode(),
-        help="Netty I/O transport mode for JVM worker/client (default: EPOLL on Linux, NIO on macOS)",
+        "--jvm-io-mode", type=str, choices=["NIO", "EPOLL", "KQUEUE"], default=default_jvm_io_mode(),
+        help="Netty I/O transport mode for JVM worker/client (default: EPOLL on Linux, KQUEUE on macOS, NIO otherwise)",
     )
     parser.add_argument("--disable-metrics", action="store_true", help="Disable celeborn.metrics.enabled on both workers")
     parser.add_argument("--celeborn-source", type=Path, default=DEFAULT_CELEBORN_SOURCE)
@@ -2928,7 +2933,10 @@ def main() -> int:
     base_worker_props = {
         **build_shared_worker_tuning(args.worker_cores),
         **({"celeborn.metrics.enabled": "false"} if args.disable_metrics else {}),
-        **{f"celeborn.{mod}.io.mode": args.jvm_io_mode for mod in ("data", "push", "fetch", "replicate", "rpc")},
+        **{
+            f"celeborn.{mod}.io.mode": args.jvm_io_mode
+            for mod in ("data", "push", "fetch", "replicate", "rpc", "rpc_service")
+        },
     }
 
     cfgs = build_workload_configs(args.smoke, args.jvm_io_mode)
