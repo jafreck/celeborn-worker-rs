@@ -570,13 +570,11 @@ object BenchClient {
       .set("celeborn.client.push.excludeWorkerOnFailure.enabled", "false")
       .set("celeborn.client.fetch.excludeWorkerOnFailure.enabled", "false")
       .set("celeborn.data.io.numConnectionsPerPeer", connectionsPerPeer.toString)
-      .set("celeborn.push.io.threads", ioThreads.toString)
-      .set("celeborn.fetch.io.threads", ioThreads.toString)
+      .set("celeborn.data.io.threads", ioThreads.toString)
+      .set("celeborn.data.io.clientThreads", ioThreads.toString)
       .set(CelebornConf.ACTIVE_STORAGE_TYPES.key, storageTypes)
     if (ioMode.nonEmpty) {
       clientConf.set("celeborn.data.io.mode", ioMode)
-      clientConf.set("celeborn.push.io.mode", ioMode)
-      clientConf.set("celeborn.fetch.io.mode", ioMode)
     }
     if (mode == "map_partition") {
       clientConf.set("celeborn.client.shuffle.partition.type", "MAP")

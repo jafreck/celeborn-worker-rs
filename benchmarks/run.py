@@ -90,10 +90,10 @@ JVM_CLIENT_FLAGS = [
 
 SHARED_WORKER_TUNING_BASE = {
     "celeborn.worker.flusher.buffer.size": "256k",
-    "celeborn.worker.disk.monitor.enabled": "false",
+    "celeborn.worker.monitor.disk.enabled": "false",
     "celeborn.metrics.enabled": "true",
     "celeborn.metrics.conf.*.sink.prometheusServlet.class": "org.apache.celeborn.common.metrics.sink.PrometheusServlet",
-    "celeborn.port.maxRetry": "0",
+    "celeborn.port.maxRetries": "0",
     "celeborn.worker.register.timeout": "60s",
     "celeborn.worker.heartbeat.timeout": "120s",
     "celeborn.worker.directMemoryRatioToPauseReceive": "0.85",
@@ -126,7 +126,7 @@ def build_shared_worker_tuning(worker_cores: int) -> dict[str, str]:
         "celeborn.worker.push.io.threads": str(io_threads),
         "celeborn.worker.fetch.io.threads": str(io_threads),
         "celeborn.worker.replicate.io.threads": str(io_threads),
-        "celeborn.worker.rpc.io.threads": str(rpc_threads),
+        "celeborn.rpc.io.threads": str(rpc_threads),
         "celeborn.worker.flusher.threads": str(flusher_threads),
         "celeborn.worker.flusher.hdd.threads": str(flusher_threads),
         "celeborn.worker.flusher.ssd.threads": str(flusher_threads),
@@ -2775,7 +2775,6 @@ SCENARIO_SPECS: list[dict[str, Any]] = [
         "storage_types": "HDD",
         "extra_props": {
             "celeborn.storage.availableTypes": "HDD",
-            "celeborn.worker.memory.readBuffer.size": "32k",
         },
     },
     {
@@ -2783,7 +2782,7 @@ SCENARIO_SPECS: list[dict[str, Any]] = [
         "profile": "standard",
         "title": "[5/8] Replicated Push Throughput & Tail Latency (2 Workers)",
         "storage_types": "HDD",
-        "extra_props": {"celeborn.client.push.replicate.enabled": "true"},
+        "extra_props": {"celeborn.storage.availableTypes": "HDD"},
         "replicated": True,
     },
     {
