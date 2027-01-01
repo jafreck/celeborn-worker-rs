@@ -1044,12 +1044,20 @@ object BenchClient {
         shuffleClient, pushPool, prevShuffleId, 0, numPartitions, numMappers,
         recordsPerMapperPerPartition, recordSize, useMergeData, basePayload,
         workerLabels, placementCounts, emitBoundaries = false)
+      // Pre-allocate and register all overlap round shuffles outside the timed overlap window
+      // so Master RegisterShuffle/RequestSlots RPC latency does not distort overlap throughput.
+      val roundShuffleIds = Array.fill(iterations)(shuffleCounter.getAndIncrement())
+      roundShuffleIds.foreach { sid =>
+        shuffleClient.getPartitionLocation(sid, numMappers, numPartitions)
+      }
+      val completedShuffleIds = new mutable.ArrayBuffer[Int]()
 
       if (recordLatency) barrierFn("overlap_ready")
       if (wasEnabled) recorder.setEnabled(true)
       emitPhaseBoundary("overlap_start", recordLatency)
-      for (_ <- 0 until iterations) {
-        val nextShuffleId = shuffleCounter.getAndIncrement()
+      var rIdx = 0
+      while (rIdx < iterations) {
+        val nextShuffleId = roundShuffleIds(rIdx)
         val fetchTargetId = prevShuffleId
         val roundStart = System.nanoTime()
         val writerF = submit(coordPool)(executeReducePushAndCommit(
@@ -1064,7 +1072,6 @@ object BenchClient {
               recordsPerMapperPerPartition, recordSize, emitBoundaries = false)
             fetched += b; verified += v; verifyNanos += vn; fetchNanos += fn
           }
-          try { shuffleClient.cleanupShuffle(fetchTargetId) } catch { case _: Throwable => () }
           (fetched, verified, verifyNanos, fetchNanos)
         }
         val (iterPushed, iterFillNanos, iterPushNanos, iterCommitNanos) = writerF.get()
@@ -1081,11 +1088,16 @@ object BenchClient {
         totalFillNanos += iterFillNanos
         totalVerifyNanos += iterVerifyNanos
         totalRecordsVerified += iterVerified
+        completedShuffleIds += fetchTargetId
         prevShuffleId = nextShuffleId
+        rIdx += 1
       }
       emitPhaseBoundary("overlap_end", recordLatency)
       recorder.setEnabled(false)
       if (recordLatency) barrierFn("overlap_done")
+      completedShuffleIds.foreach { sid =>
+        try { shuffleClient.cleanupShuffle(sid) } catch { case _: Throwable => () }
+      }
 
       val (drainBytes, _, _, _) = executeReduceFetch(
         shuffleClient, fetchPool, prevShuffleId, numPartitions, numMappers, numReducers,
