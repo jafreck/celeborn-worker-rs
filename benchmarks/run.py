@@ -1586,12 +1586,12 @@ def run_scenario(
             "rust_to_rust": [("rust", "rust-1"), ("rust", "rust-2")],
             "mixed_interop": [("jvm", "jvm-worker"), ("rust", "rust-worker")],
         }
-        even_order = ["jvm_to_jvm", "rust_to_rust", "mixed_interop"]
-        odd_order = ["rust_to_rust", "jvm_to_jvm", "mixed_interop"]
+        topo_names = ["jvm_to_jvm", "rust_to_rust", "mixed_interop"]
+        trial_orders = [topo_names[i:] + topo_names[:i] for i in range(len(topo_names))]
     else:
         topo_specs = {"jvm": [("jvm", "jvm")], "rust": [("rust", "rust")]}
-        even_order = ["jvm", "rust"]
-        odd_order = ["rust", "jvm"]
+        topo_names = ["jvm", "rust"]
+        trial_orders = [["jvm", "rust"], ["rust", "jvm"]]
 
     per_topo_trials: dict[str, list[dict[str, Any]]] = {k: [] for k in topo_specs}
 
@@ -1636,7 +1636,7 @@ def run_scenario(
         http_json(f"http://127.0.0.1:{control_port}/clear-workers", method="POST")
 
         for trial_idx in range(trials):
-            order = even_order if trial_idx % 2 == 0 else odd_order
+            order = trial_orders[trial_idx % len(trial_orders)]
             for topo_name in order:
                 specs = topo_specs[topo_name]
                 run_dir = scen_dir / f"{topo_name}-t{trial_idx}"
@@ -1844,7 +1844,7 @@ def run_scenario(
         },
     }
     if replicated:
-        out["topologies"] = {k: aggregate_trial_records(per_topo_trials[k]) for k in even_order}
+        out["topologies"] = {k: aggregate_trial_records(per_topo_trials[k]) for k in topo_names}
     else:
         out["storage_types"] = storage_types
         out["extra_worker_props"] = worker_props
